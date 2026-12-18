@@ -1,0 +1,110 @@
+# minserve
+
+`minserve` is a minimal LLM serving engine built from scratch in Python and Triton for Qwen2, Qwen2.5, and Qwen3 checkpoints. It runs full unit and parity tests on CPU and benchmarks real model weights on a Google Colab NVIDIA L4 GPU.
+
+For procedures to run tests, the HTTP server, and Colab benchmarks, read [the how-to guide](docs/how-to-run.md). For architecture trade-offs, roofline math, and bugs found on L4, read [the design notes](docs/design-notes.md).
+
+## Quick start
+
+```bash
+uv sync --extra cpu --extra dev --extra server
+uv run pytest -v
+uv run python -m benchmarks.roofline_report --model qwen2.5-3b --gpu L4
+```
+
+## Benchmark summary on NVIDIA L4
+
+All GPU benchmarks below ran `Qwen/Qwen2.5-3B-Instruct` in `bfloat16` on one Google Colab NVIDIA L4 (`24 GB` VRAM, `300 GB/s` HBM bandwidth, `121 TFLOP/s` dense FP16, `403.3 FLOPs/byte` ridge point).
+
+### Single-request decode progression
+
+At batch size `1`, the analytical L4 HBM bandwidth ceiling is `48.6 tok/s` (`20.58 ms` per token) across `results/m1_l4_baseline.json` and `results/m4_l4_cudagraph.json`. Regenerate the baselines with `python -m benchmarks.bench_m1_baseline` and `python -m benchmarks.bench_m4_cudagraph_vllm`, and the speculative numbers with `python -m benchmarks.bench_m5_speculative`.
+
+| Engine configuration | Decode (`tok/s`) | TPOT (`ms`) | HBM ceiling (%) | Artifact |
+| :--- | ---: | ---: | ---: | :--- |
+| HuggingFace `transformers.generate` | 25.5 | 39.18 | 52.5% | [m1_l4_baseline.json](results/m1_l4_baseline.json) |
+| `MinimalEngine` eager | 28.7 | 34.89 | 59.0% | [m1_l4_baseline.json](results/m1_l4_baseline.json) |
+| `PagedEngine` with Triton (`B=1`) | 28.0 | 35.68 | 57.7% | [m4_l4_cudagraph.json](results/m4_l4_cudagraph.json) |
+| `PagedEngine` with Triton and CUDA Graphs (`B=1`) | 37.3 | 26.79 | 76.9% | [m4_l4_cudagraph.json](results/m4_l4_cudagraph.json) |
+| `SpeculativeEngine` (`Qwen2.5-0.5B-Instruct`, `K=6`, mean) | 47.4 | 21.10 | 97.5% | [m5_l4_speculative.json](results/m5_l4_speculative.json) |
+| `SpeculativeEngine` (`Qwen2.5-0.5B-Instruct`, `K=6`, RAG) | 56.8 | 17.62 | 116.9% | [m5_l4_speculative.json](results/m5_l4_speculative.json) |
+| `SpeculativeEngine` (N-gram `n=3`, `K=5`, mean) | 43.9 | 22.80 | 90.4% | [m5_l4_speculative.json](results/m5_l4_speculative.json) |
+| `SpeculativeEngine` (N-gram `n=3`, `K=5`, RAG) | 57.0 | 17.56 | 117.3% | [m5_l4_speculative.json](results/m5_l4_speculative.json) |
+
+On coding and RAG, speculative decoding reads the 3B model weights once for multiple accepted tokens, so output rate exceeds the single-token B=1 HBM ceiling. On open-ended chat (`28.7%` acceptance at `K=6`), neural drafting drops to `32.3 tok/s`, which is slower than the `36.8 tok/s` `B=1` CUDA Graph baseline.
+
+### Pure-decode CUDA Graph batch sweep
+
+Measurements used `64`-token prompts and `64` decode steps at fixed batch size with `ignore_eos=True` ([m4_l4_cudagraph.json](results/m4_l4_cudagraph.json)).
+
+| Batch size | Eager (`tok/s`) | CUDA Graph (`tok/s`) | Speedup | Graph TPOT (`ms`) | L4 roofline (`tok/s`) | HBM ceiling (%) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 28.0 | 37.3 | 1.33x | 26.79 | 48.6 | 76.9% |
+| 2 | 56.6 | 71.2 | 1.26x | 28.08 | 97.1 | 73.3% |
+| 4 | 111.0 | 144.1 | 1.30x | 27.77 | 194.0 | 74.3% |
+| 8 | 223.5 | 283.6 | 1.27x | 28.21 | 387.1 | 73.3% |
+| 16 | 441.2 | 547.9 | 1.24x | 29.20 | 770.7 | 71.1% |
+
+### Comparison against vLLM
+
+To compare end-to-end throughput against a production engine, [bench_vllm_comparison.py](benchmarks/bench_vllm_comparison.py) ran `minserve` and `vLLM 0.35.0` in separate processes on the same L4 using identical deterministic token-ID prompts (`64`-token prompts, `128` output tokens, `temperature=0.0`, `ignore_eos=True`, prefix caching disabled) ([l4_vllm_comparison.json](results/l4_vllm_comparison.json)).
+
+| Batch size | `minserve` eager (`tok/s`) | `minserve` graph (`tok/s`) | `vLLM 0.35.0` (`tok/s`) | Share of `vLLM` | `minserve` HBM ceiling (%) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 29.3 | 36.9 | 39.1 | 94.5% | 76.5% |
+| 4 | 113.1 | 141.3 | 151.0 | 93.6% | 74.0% |
+| 8 | 220.7 | 274.7 | 296.7 | 92.6% | 72.7% |
+| 16 | 421.8 | 515.3 | 572.4 | 90.0% | 70.4% |
+| 32 | 781.1 | 876.8 | 1019.2 | 86.0% | 63.0% |
+
+On a shared-prefix burst (`32` requests sharing a warm `256`-token prefix with `24` to `48` fresh suffix tokens and `64` output tokens, prefix caching enabled on both engines), `minserve` reached `677.3 tok/s` eager and `730.8 tok/s` with CUDA Graphs (`88.2%` prefix hit rate, `2.802 s`), compared with `1000.6 tok/s` (`2.047 s`) for `vLLM 0.35.0` (`73.0%` of `vLLM`).
+
+### Shared-prefix serving
+
+The workload sent `16` Poisson requests at `10.0 req/s` sharing a `256`-token prefix with `24` to `48` suffix tokens and `48` output tokens.
+
+In [m3_l4_paged.json](results/m3_l4_paged.json) (`max_num_seqs=8`, `chunk_budget=128`, `num_blocks=256`):
+
+| Policy | Output (`tok/s`) | TTFT p50 (`ms`) | TTFT p99 (`ms`) | TPOT p50 (`ms`) | Prefix hit (%) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `M2 Slot + Chunked` | 97.9 | 746.9 | 4061.9 | 70.1 | 0.0% |
+| `M3 Paged + Triton` | 158.6 | 638.1 | 2456.2 | 41.6 | 0.0% |
+| `M3 Paged + Radix` | 196.5 | 163.0 | 1503.0 | 36.0 | 83.1% |
+
+In [m4_l4_cudagraph.json](results/m4_l4_cudagraph.json) (`max_num_seqs=16`, `chunk_budget=256`, `num_blocks=512`):
+
+| Policy | Output (`tok/s`) | TTFT p50 (`ms`) | TPOT p50 (`ms`) | Prefix hit (%) | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `M3 Paged + Radix` (eager) | 295.3 | 96.0 | 38.5 | 83.1% | 62 scheduler steps |
+| `M4 Paged + Radix + CUDA Graph` | 334.4 | 88.1 | 33.1 | 83.1% | 53 graph replays |
+| `M4 HTTP SSE` (async client) | 317.8 | n/a | n/a | 96.9% | `1611.9 ms` end-to-end p50 |
+
+### Triton kernel parity and microbenchmark
+
+Across `42` test cases covering `fused_rope_and_kv_write` (`T = 1, 16, 128`) and `paged_decode_attention` (`Qwen2.5-3B` and `Qwen3-4B` GQA shapes, `B = 1, 8, 32`, context `64` to `2048`), Triton matched the PyTorch references with `max_diff` `2.26e-6` in `float32` and `3.91e-3` in `bfloat16` ([m3_l4_paged.json](results/m3_l4_paged.json)). At `B=16` and `ctx=1024` in `bfloat16`, `paged_decode_attention` finished in `0.169 ms` compared with `3.318 ms` for the PyTorch gather and SDPA reference (`19.65x` speedup).
+
+## Repository layout
+
+Source files in `src/minserve/` total `4,559` lines across `15` Python files (`wc -l src/minserve/*.py src/minserve/kernels/*.py`). The suite in `tests/` contains `31` CPU unit, parity, and statistical tests (`uv run pytest -v`).
+
+| Path | Role and key symbols |
+| :--- | :--- |
+| [src/minserve/config.py](src/minserve/config.py) | `ModelConfig`, `PRESET_CONFIGS` for Qwen2, Qwen2.5, and Qwen3 |
+| [src/minserve/model.py](src/minserve/model.py) | `QwenForCausalLM`, `safetensors` loader, `forward`, `forward_batch`, `forward_paged` |
+| [src/minserve/kv_cache.py](src/minserve/kv_cache.py) | `ContiguousKVCache`, `SlotKVCache`, `PagedKVCache` |
+| [src/minserve/block_manager.py](src/minserve/block_manager.py) | `BlockManager`, `RadixNode` with LRU leaf eviction and prefix dedup |
+| [src/minserve/sequence.py](src/minserve/sequence.py) | `Sequence`, `SequenceStatus`, TTFT and TPOT metrics |
+| [src/minserve/scheduler.py](src/minserve/scheduler.py) | `Scheduler`, `PagedScheduler` with chunked prefill and LIFO preemption |
+| [src/minserve/kernels/paged_ops.py](src/minserve/kernels/paged_ops.py) | `fused_rope_and_kv_write`, `paged_decode_attention` in Triton and PyTorch |
+| [src/minserve/cudagraph.py](src/minserve/cudagraph.py) | `CUDAGraphRunner` with bucket padding and `slot_mapping = -1` guard |
+| [src/minserve/engine.py](src/minserve/engine.py) | `MinimalEngine`, `ContinuousEngine`, `PagedEngine` |
+| [src/minserve/sampler.py](src/minserve/sampler.py) | `SamplingParams`, `logits_to_probs`, `sample_next_token` |
+| [src/minserve/server.py](src/minserve/server.py) | `AsyncPagedEngine`, `create_app`, OpenAI `/v1/completions` and `/v1/chat/completions` SSE server |
+| [src/minserve/speculative.py](src/minserve/speculative.py) | `SpeculativeEngine`, `NeuralDraftProposer`, `NgramDraftProposer`, `verify_draft_tokens` |
+| [src/minserve/roofline.py](src/minserve/roofline.py) | `HARDWARE_SPECS`, `decode_step_analysis`, `prefill_analysis`, `crossover_batch_size` |
+| [benchmarks/](benchmarks/) | `roofline_report.py`, milestone scripts `bench_m1_baseline.py` through `bench_m5_speculative.py`, and `bench_vllm_comparison.py` |
+| [tests/](tests/) | `31` tests across parity, KV cache, continuous batching, paged Radix, CUDA Graphs, HTTP SSE, and speculative TVD |
+
+## Supported models and scope
+
+`minserve` loads single-file and sharded HuggingFace `safetensors` checkpoints for `Qwen2`, `Qwen2.5`, and `Qwen3` architectures, supporting GQA, optional QK-Norm, and tied or untied embeddings on CPU (`float32`) or one CUDA GPU (`float32`, `float16`, `bfloat16`). Multi-GPU tensor parallelism, quantized weights (`INT4` or `FP8`), quantized KV caches, and split-K FlashDecoding are not implemented.

@@ -1,0 +1,326 @@
+{
+  "target_model": "Qwen/Qwen2.5-3B-Instruct",
+  "draft_model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "device": "NVIDIA L4",
+  "dtype": "torch.bfloat16",
+  "max_new_tokens": 128,
+  "tasks": {
+    "coding": {
+      "baseline_eager": {
+        "completion_tokens": 128,
+        "prefill_time_s": 0.04788285300000439,
+        "decode_time_s": 4.333984229000009,
+        "decode_tok_s": 29.30329075731386,
+        "tpot_ms": 34.12586007086621
+      },
+      "baseline_cudagraph": {
+        "completion_tokens": 128,
+        "prefill_time_s": 0.04639501299999438,
+        "decode_time_s": 3.4361267349999878,
+        "decode_tok_s": 36.96021997861509,
+        "tpot_ms": 27.05611602362195
+      },
+      "Spec Neural (K=2)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 33.80194233791016,
+        "tpot_ms": 29.584098748031472,
+        "speedup_vs_eager": 1.1535203543470105,
+        "speedup_vs_cudagraph": 0.9145492737182764,
+        "acceptance_rate": 0.8404255319148937,
+        "mean_tokens_per_round": 2.6458333333333335,
+        "num_rounds": 48,
+        "total_draft_tokens": 94,
+        "total_accepted_tokens": 79,
+        "draft_time_ms": 1444.3725489999224,
+        "verify_time_ms": 2311.2319539999644,
+        "parity": "diff@80"
+      },
+      "Spec Neural (K=4)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 44.90248084689892,
+        "tpot_ms": 22.270484417322848,
+        "speedup_vs_eager": 1.5323357782160227,
+        "speedup_vs_cudagraph": 1.2148867315421596,
+        "acceptance_rate": 0.6888888888888889,
+        "mean_tokens_per_round": 3.735294117647059,
+        "num_rounds": 34,
+        "total_draft_tokens": 135,
+        "total_accepted_tokens": 93,
+        "draft_time_ms": 1197.7966709999919,
+        "verify_time_ms": 1629.40215200004,
+        "parity": "diff@80"
+      },
+      "Spec Neural (K=6)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 53.057960701346424,
+        "tpot_ms": 18.847313141732254,
+        "speedup_vs_eager": 1.8106485425396666,
+        "speedup_vs_cudagraph": 1.4355423407124028,
+        "acceptance_rate": 0.6558441558441559,
+        "mean_tokens_per_round": 4.884615384615385,
+        "num_rounds": 26,
+        "total_draft_tokens": 154,
+        "total_accepted_tokens": 101,
+        "draft_time_ms": 1137.4862049999592,
+        "verify_time_ms": 1255.1963220000175,
+        "parity": "diff@80"
+      },
+      "Spec Ngram (n=3, K=5)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 37.17981153599796,
+        "tpot_ms": 26.896317078740093,
+        "speedup_vs_eager": 1.2687930459386438,
+        "speedup_vs_cudagraph": 1.0059412946543587,
+        "acceptance_rate": 0.18518518518518517,
+        "mean_tokens_per_round": 1.040983606557377,
+        "num_rounds": 122,
+        "total_draft_tokens": 27,
+        "total_accepted_tokens": 5,
+        "draft_time_ms": 3.6370450000333676,
+        "verify_time_ms": 3408.6208929998634,
+        "parity": "diff@88"
+      },
+      "Spec Neural T=0.7 (K=4)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 33.453397453869385,
+        "tpot_ms": 29.892330110236234,
+        "speedup_vs_eager": 1.1416259604058188,
+        "speedup_vs_cudagraph": 0.9051190028962293,
+        "acceptance_rate": 0.7401574803149606,
+        "mean_tokens_per_round": 3.8484848484848486,
+        "num_rounds": 33,
+        "total_draft_tokens": 127,
+        "total_accepted_tokens": 94,
+        "draft_time_ms": 1953.506603999955,
+        "verify_time_ms": 1841.5869049999571,
+        "parity": "stoch"
+      }
+    },
+    "rag": {
+      "baseline_eager": {
+        "completion_tokens": 128,
+        "prefill_time_s": 0.06603106200000752,
+        "decode_time_s": 4.279365804000008,
+        "decode_tok_s": 29.67729467793816,
+        "tpot_ms": 33.695793732283526
+      },
+      "baseline_cudagraph": {
+        "completion_tokens": 128,
+        "prefill_time_s": 0.05092962699995951,
+        "decode_time_s": 3.4847525149999683,
+        "decode_tok_s": 36.444481911795435,
+        "tpot_ms": 27.438996181102112
+      },
+      "Spec Neural (K=2)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 33.25528745061347,
+        "tpot_ms": 30.070406141732285,
+        "speedup_vs_eager": 1.1205633064436686,
+        "speedup_vs_cudagraph": 0.9124917053588362,
+        "acceptance_rate": 0.8315789473684211,
+        "mean_tokens_per_round": 2.6458333333333335,
+        "num_rounds": 48,
+        "total_draft_tokens": 95,
+        "total_accepted_tokens": 79,
+        "draft_time_ms": 1471.9432230002099,
+        "verify_time_ms": 2345.3655759997787,
+        "parity": "exact"
+      },
+      "Spec Neural (K=4)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 48.484795416499374,
+        "tpot_ms": 20.625022574802905,
+        "speedup_vs_eager": 1.6337336655063288,
+        "speedup_vs_cudagraph": 1.3303741162748435,
+        "acceptance_rate": 0.8362068965517241,
+        "mean_tokens_per_round": 4.233333333333333,
+        "num_rounds": 30,
+        "total_draft_tokens": 116,
+        "total_accepted_tokens": 97,
+        "draft_time_ms": 1181.7675659999622,
+        "verify_time_ms": 1436.5488989998312,
+        "parity": "exact"
+      },
+      "Spec Neural (K=6)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 56.75915744927961,
+        "tpot_ms": 17.61830240157471,
+        "speedup_vs_eager": 1.9125448618291299,
+        "speedup_vs_cudagraph": 1.5574143044933568,
+        "acceptance_rate": 0.7703703703703704,
+        "mean_tokens_per_round": 5.521739130434782,
+        "num_rounds": 23,
+        "total_draft_tokens": 135,
+        "total_accepted_tokens": 104,
+        "draft_time_ms": 1107.2216589998902,
+        "verify_time_ms": 1129.4669330000033,
+        "parity": "exact"
+      },
+      "Spec Ngram (n=3, K=5)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 56.959990431725956,
+        "tpot_ms": 17.556182724409542,
+        "speedup_vs_eager": 1.9193120885802812,
+        "speedup_vs_cudagraph": 1.5629249599317414,
+        "acceptance_rate": 0.7283950617283951,
+        "mean_tokens_per_round": 1.8676470588235294,
+        "num_rounds": 68,
+        "total_draft_tokens": 81,
+        "total_accepted_tokens": 59,
+        "draft_time_ms": 3.2706229998780145,
+        "verify_time_ms": 2224.270510000281,
+        "parity": "exact"
+      },
+      "Spec Neural T=0.7 (K=4)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 37.85932106486033,
+        "tpot_ms": 26.413574566929153,
+        "speedup_vs_eager": 1.2756998734458305,
+        "speedup_vs_cudagraph": 1.0388217661178214,
+        "acceptance_rate": 0.875,
+        "mean_tokens_per_round": 4.379310344827586,
+        "num_rounds": 29,
+        "total_draft_tokens": 112,
+        "total_accepted_tokens": 98,
+        "draft_time_ms": 1791.1155259998282,
+        "verify_time_ms": 1562.3161430000323,
+        "parity": "stoch"
+      }
+    },
+    "chat": {
+      "baseline_eager": {
+        "completion_tokens": 128,
+        "prefill_time_s": 0.047856243000012455,
+        "decode_time_s": 4.283428125,
+        "decode_tok_s": 29.649149301413804,
+        "tpot_ms": 33.72778051181103
+      },
+      "baseline_cudagraph": {
+        "completion_tokens": 128,
+        "prefill_time_s": 0.04600572999999031,
+        "decode_time_s": 3.446604223999998,
+        "decode_tok_s": 36.84786292422303,
+        "tpot_ms": 27.138615937007856
+      },
+      "Spec Neural (K=2)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 30.56603106790407,
+        "tpot_ms": 32.71605651968509,
+        "speedup_vs_eager": 1.0309243869754654,
+        "speedup_vs_cudagraph": 0.8295197778704987,
+        "acceptance_rate": 0.5862068965517241,
+        "mean_tokens_per_round": 2.152542372881356,
+        "num_rounds": 59,
+        "total_draft_tokens": 116,
+        "total_accepted_tokens": 68,
+        "draft_time_ms": 1343.1241559999876,
+        "verify_time_ms": 2809.944243000075,
+        "parity": "diff@61"
+      },
+      "Spec Neural (K=4)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 32.79529629326069,
+        "tpot_ms": 30.492177629921162,
+        "speedup_vs_eager": 1.1061125551989064,
+        "speedup_vs_cudagraph": 0.8900189506431793,
+        "acceptance_rate": 0.36097560975609755,
+        "mean_tokens_per_round": 2.3962264150943398,
+        "num_rounds": 53,
+        "total_draft_tokens": 205,
+        "total_accepted_tokens": 74,
+        "draft_time_ms": 1334.4901279999135,
+        "verify_time_ms": 2536.276597999745,
+        "parity": "diff@106"
+      },
+      "Spec Neural (K=6)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 32.34368431140183,
+        "tpot_ms": 30.9179371889763,
+        "speedup_vs_eager": 1.0908806853982667,
+        "speedup_vs_cudagraph": 0.8777628265149606,
+        "acceptance_rate": 0.2872727272727273,
+        "mean_tokens_per_round": 2.6458333333333335,
+        "num_rounds": 48,
+        "total_draft_tokens": 275,
+        "total_accepted_tokens": 79,
+        "draft_time_ms": 1607.0776650000766,
+        "verify_time_ms": 2317.950741000118,
+        "parity": "diff@106"
+      },
+      "Spec Ngram (n=3, K=5)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 37.45719709312509,
+        "tpot_ms": 26.697139070866047,
+        "speedup_vs_eager": 1.263348122144569,
+        "speedup_vs_cudagraph": 1.0165364859871289,
+        "acceptance_rate": 0.25,
+        "mean_tokens_per_round": 1.040983606557377,
+        "num_rounds": 122,
+        "total_draft_tokens": 20,
+        "total_accepted_tokens": 5,
+        "draft_time_ms": 3.4888080005543998,
+        "verify_time_ms": 3383.5567979998586,
+        "parity": "diff@106"
+      },
+      "Spec Neural T=0.7 (K=4)": {
+        "completion_tokens": 128,
+        "decode_tok_s": 21.82565601767828,
+        "tpot_ms": 45.817637700787685,
+        "speedup_vs_eager": 0.7361309356905406,
+        "speedup_vs_cudagraph": 0.5923180962370151,
+        "acceptance_rate": 0.3111111111111111,
+        "mean_tokens_per_round": 2.2280701754385963,
+        "num_rounds": 57,
+        "total_draft_tokens": 225,
+        "total_accepted_tokens": 70,
+        "draft_time_ms": 2721.929870000224,
+        "verify_time_ms": 3094.789604999903,
+        "parity": "stoch"
+      }
+    }
+  },
+  "aggregate": {
+    "Target Eager (B=1)": {
+      "mean_decode_tok_s": 29.54324491222194,
+      "mean_speedup_vs_eager": 1.0,
+      "mean_speedup_vs_cudagraph": 0.8039284285624246,
+      "mean_acceptance_rate": null
+    },
+    "Target CUDAGraph (B=1)": {
+      "mean_decode_tok_s": 36.750854938211184,
+      "mean_speedup_vs_eager": 1.2440405577986478,
+      "mean_speedup_vs_cudagraph": 1.0,
+      "mean_acceptance_rate": null
+    },
+    "Spec Neural (K=2)": {
+      "mean_decode_tok_s": 32.54108695214257,
+      "mean_speedup_vs_eager": 1.1016693492553815,
+      "mean_speedup_vs_cudagraph": 0.8855202523158704,
+      "mean_acceptance_rate": 0.7527371252783462
+    },
+    "Spec Neural (K=4)": {
+      "mean_decode_tok_s": 42.06085751888633,
+      "mean_speedup_vs_eager": 1.424060666307086,
+      "mean_speedup_vs_cudagraph": 1.1450932661533941,
+      "mean_acceptance_rate": 0.6286904650655701
+    },
+    "Spec Neural (K=6)": {
+      "mean_decode_tok_s": 47.38693415400929,
+      "mean_speedup_vs_eager": 1.6046913632556876,
+      "mean_speedup_vs_cudagraph": 1.2902398239069068,
+      "mean_acceptance_rate": 0.5711624178290845
+    },
+    "Spec Ngram (n=3, K=5)": {
+      "mean_decode_tok_s": 43.86566635361634,
+      "mean_speedup_vs_eager": 1.4838177522211646,
+      "mean_speedup_vs_cudagraph": 1.1951342468577428,
+      "mean_acceptance_rate": 0.3878600823045268
+    },
+    "Spec Neural T=0.7 (K=4)": {
+      "mean_decode_tok_s": 31.046124845469333,
+      "mean_speedup_vs_eager": 1.0511522565140632,
+      "mean_speedup_vs_cudagraph": 0.8454196217503552,
+      "mean_acceptance_rate": 0.6420895304753572
+    }
+  }
+}

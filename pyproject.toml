@@ -1,0 +1,75 @@
+[project]
+name = "minserve"
+version = "0.1.0"
+description = "Minimal LLM serving engine built from scratch in Python + Triton, developed CPU-first and benchmarked on Colab GPUs."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Sarvajit Khadka", email = "sarvajitkhadka444@gmail.com" }]
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub>=0.26",
+    "safetensors>=0.4",
+    "tokenizers>=0.20",
+]
+
+[project.urls]
+Homepage = "https://sarvajit.com.np"
+Repository = "https://github.com/sarvkk/minserve"
+
+[project.optional-dependencies]
+cpu = ["torch>=2.5"]
+cu124 = ["torch>=2.5"]
+server = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+]
+dev = [
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "transformers>=4.46",
+]
+
+[project.scripts]
+minserve-roofline = "benchmarks.roofline_report:main"
+minserve-serve = "minserve.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/minserve", "benchmarks"]
+
+[tool.uv]
+conflicts = [
+    [{ extra = "cpu" }, { extra = "cu124" }],
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu124", extra = "cu124" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

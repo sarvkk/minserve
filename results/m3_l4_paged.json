@@ -1,0 +1,62 @@
+{
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "device": "NVIDIA L4",
+  "triton": {
+    "skipped": false,
+    "num_checks": 42,
+    "all_passed": true,
+    "max_diff_f32": 2.2649765014648438e-06,
+    "max_diff_bf16": 0.00390625,
+    "microbench_b16_ctx1024": {
+      "triton_ms": 0.16882599999235026,
+      "pytorch_ref_ms": 3.3182029999920815,
+      "speedup": 19.65457334855078
+    }
+  },
+  "parity_m2_m3": true,
+  "parity_prefix_on_off": true,
+  "policies": {
+    "M2 Slot + Chunked": {
+      "wall_time_s": 7.844859732000003,
+      "output_tok_s": 97.89849993967995,
+      "total_tok_s": 689.4960757470428,
+      "ttft_p50_ms": 746.8522674791984,
+      "ttft_p99_ms": 4061.897983470544,
+      "tpot_p50_ms": 70.078446617021,
+      "itl_p99_ms": 77.08301300002063,
+      "kv_mb": 150.994944,
+      "prefix_hit_pct": 0.0,
+      "preemptions": 0,
+      "steps": 117,
+      "slo_goodput_pct": 0.0
+    },
+    "M3 Paged + Triton": {
+      "wall_time_s": 4.8420413179999855,
+      "output_tok_s": 158.61079027661495,
+      "total_tok_s": 1117.090839331003,
+      "ttft_p50_ms": 638.0552664791708,
+      "ttft_p99_ms": 2456.218050470511,
+      "tpot_p50_ms": 41.55487051063835,
+      "itl_p99_ms": 62.529396999991604,
+      "kv_mb": 150.994944,
+      "prefix_hit_pct": 0.0,
+      "preemptions": 0,
+      "steps": 117,
+      "slo_goodput_pct": 37.5
+    },
+    "M3 Paged + Radix": {
+      "wall_time_s": 3.9087543410000194,
+      "output_tok_s": 196.4820331490861,
+      "total_tok_s": 1383.8168194054774,
+      "ttft_p50_ms": 162.99344300000485,
+      "ttft_p99_ms": 1502.9666662717034,
+      "tpot_p50_ms": 36.02345091489395,
+      "itl_p99_ms": 66.9258699999773,
+      "kv_mb": 150.994944,
+      "prefix_hit_pct": 83.08554190907132,
+      "preemptions": 0,
+      "steps": 106,
+      "slo_goodput_pct": 50.0
+    }
+  }
+}

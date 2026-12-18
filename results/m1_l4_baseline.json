@@ -1,0 +1,31 @@
+{
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "device": "NVIDIA L4",
+  "dtype": "torch.bfloat16",
+  "prompt_tokens": 23,
+  "exact_greedy_parity": false,
+  "first_diff_step": 11,
+  "minserve": {
+    "completion_tokens": 128,
+    "prefill_time_s": 0.03596454799998128,
+    "decode_time_s": 4.430592633999993,
+    "ttft_ms": 35.96454799998128,
+    "tpot_ms": 34.88655617322829,
+    "prefill_tok_s": 639.5186726665374,
+    "decode_tok_s": 28.664336916333212
+  },
+  "hf": {
+    "completion_tokens": 128,
+    "prefill_time_s": 0.04196295400001304,
+    "total_time_s": 5.01802867699999,
+    "decode_tok_s": 25.522170941792563,
+    "end_to_end_tok_s": 25.508024811951522
+  },
+  "roofline": {
+    "gpu": "NVIDIA L4",
+    "context_len": 87,
+    "decode_ceiling_tok_s": 48.58233079440086,
+    "minserve_hbm_pct": 59.001567952019286,
+    "hf_hbm_pct": 52.53385443732973
+  }
+}

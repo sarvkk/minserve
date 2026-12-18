@@ -1,0 +1,105 @@
+{
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "device": "NVIDIA L4",
+  "gpu_key": "L4",
+  "dtype": "torch.bfloat16",
+  "vllm_version": "0.35.0",
+  "workload": {
+    "batches": [
+      1,
+      4,
+      8,
+      16,
+      32
+    ],
+    "prompt_len": 64,
+    "decode_tokens": 128,
+    "prefix_requests": 32,
+    "prefix_len": 256,
+    "prefix_output_len": 64
+  },
+  "batch_comparison": [
+    {
+      "batch_size": 1,
+      "minserve_eager_e2e_tok_s": 29.303743424812982,
+      "minserve_graph_e2e_tok_s": 36.93125321134903,
+      "minserve_graph_decode_tok_s": 37.15928379842461,
+      "minserve_graph_tpot_ms": 26.911175291338516,
+      "minserve_roofline_tok_s": 48.57044261179688,
+      "minserve_hbm_pct": 76.50596082770574,
+      "vllm_e2e_tok_s": 39.076241938950986,
+      "minserve_pct_of_vllm": 94.5107599370659,
+      "exact_parity_vs_vllm_first32": false
+    },
+    {
+      "batch_size": 4,
+      "minserve_eager_e2e_tok_s": 113.10892941330604,
+      "minserve_graph_e2e_tok_s": 141.32266908424148,
+      "minserve_graph_decode_tok_s": 143.42475179769588,
+      "minserve_graph_tpot_ms": 27.88918892913336,
+      "minserve_roofline_tok_s": 193.83752565478417,
+      "minserve_hbm_pct": 73.99225269369609,
+      "vllm_e2e_tok_s": 150.97178866997552,
+      "minserve_pct_of_vllm": 93.60866048502146,
+      "exact_parity_vs_vllm_first32": false
+    },
+    {
+      "batch_size": 8,
+      "minserve_eager_e2e_tok_s": 220.69794965775046,
+      "minserve_graph_e2e_tok_s": 274.7131456935608,
+      "minserve_graph_decode_tok_s": 281.0339966668162,
+      "minserve_graph_tpot_ms": 28.466306905511196,
+      "minserve_roofline_tok_s": 386.49669991596426,
+      "minserve_hbm_pct": 72.71316850258263,
+      "vllm_e2e_tok_s": 296.7313583016399,
+      "minserve_pct_of_vllm": 92.57974865410192,
+      "exact_parity_vs_vllm_first32": true
+    },
+    {
+      "batch_size": 16,
+      "minserve_eager_e2e_tok_s": 421.8121240808005,
+      "minserve_graph_e2e_tok_s": 515.3447688221725,
+      "minserve_graph_decode_tok_s": 540.7074669983507,
+      "minserve_graph_tpot_ms": 29.59086192913405,
+      "minserve_roofline_tok_s": 768.3227142255831,
+      "minserve_hbm_pct": 70.3750464469018,
+      "vllm_e2e_tok_s": 572.440618970894,
+      "minserve_pct_of_vllm": 90.02589120049419,
+      "exact_parity_vs_vllm_first32": true
+    },
+    {
+      "batch_size": 32,
+      "minserve_eager_e2e_tok_s": 781.1327001763681,
+      "minserve_graph_e2e_tok_s": 876.8342757327036,
+      "minserve_graph_decode_tok_s": 955.9053518021465,
+      "minserve_graph_tpot_ms": 33.47611762992135,
+      "minserve_roofline_tok_s": 1518.2973044756975,
+      "minserve_hbm_pct": 62.9590363484339,
+      "vllm_e2e_tok_s": 1019.1563534380501,
+      "minserve_pct_of_vllm": 86.03530486512366,
+      "exact_parity_vs_vllm_first32": false
+    }
+  ],
+  "prefix_batch_comparison": {
+    "minserve_eager": {
+      "wall_time_s": 3.0238642260000006,
+      "output_tok_s": 677.2790862733661,
+      "total_tok_s": 3758.1052423879555,
+      "prefix_hit_pct": 88.24733383604439,
+      "cudagraph_replays": 0
+    },
+    "minserve_graph": {
+      "wall_time_s": 2.802411054999993,
+      "output_tok_s": 730.7992866878,
+      "total_tok_s": 4055.0796357032027,
+      "prefix_hit_pct": 88.24733383604439,
+      "cudagraph_replays": 63
+    },
+    "vllm": {
+      "wall_time_s": 2.0468570680000084,
+      "output_tok_s": 1000.5583838841802,
+      "total_tok_s": 5551.926501201086
+    },
+    "minserve_pct_of_vllm": 73.03914478741639
+  }
+}
