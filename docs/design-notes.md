@@ -92,12 +92,14 @@ Four concrete bottlenecks caused the gap to `vLLM 0.35.0`. M6 fixes each one whi
 - Batched `paged_prefill_attention` replaces the per-sequence gather and SDPA loop. On L4 in `bfloat16` ([l4_m6_kernels.json](../results/l4_m6_kernels.json)), prefill attention runs `95.58x` faster than the PyTorch reference at `B=64`, `q_len=64` (`0.150 ms`) and `51.58x` faster on `Prefix32` (`0.246 ms`).
 - [sampler.py](../src/minserve/sampler.py) replaces serial per-row `.item()` calls with `sample_batch` (one GPU kernel and one bulk `.tolist()` transfer) and skips full-vocab sorting when `top_k` is set. [cudagraph.py](../src/minserve/cudagraph.py) stages decode metadata in pinned host buffers via `replay_from_lists` with an event guard before overwriting host staging.
 
-On L4 ([l4_m6_minserve.json](../results/l4_m6_minserve.json)), `minserve` with CUDA Graphs moved from `94.5%` to `86.0%` of `vLLM 0.35.0` up to `100.7%` to `101.5%` across `B=1` through `B=32`. On the 32-request shared-prefix burst, throughput jumped from `730.8` to `992.8 tok/s` (`99.2%` of `vLLM`). Re-running M6 on A100-80GB is the next check to confirm how much of the `2.35 ms` decode gap and `Prefix32` gap close at `2039 GB/s`.
+On L4 ([l4_m6_minserve.json](../results/l4_m6_minserve.json)), `minserve` with CUDA Graphs moved from `94.5%` to `86.0%` of `vLLM 0.35.0` up to `100.7%` to `101.5%` across `B=1` through `B=32`. On the 32-request shared-prefix burst, throughput jumped from `730.8` to `992.8 tok/s` (`99.2%` of `vLLM`).
+
+On A100-80GB ([a100_m6_minserve.json](../results/a100_m6_minserve.json), [a100_m6_kernels.json](../results/a100_m6_kernels.json)), `B=1` jumped `1.43x` from `119.7` to `171.5 tok/s` (`5.69 ms` TPOT, `53.3%` HBM, `103.0%` of `vLLM 0.35.0`). At `B=64`, throughput jumped `2.26x` from `3675.1` to `8289.3 tok/s` (`6.94 ms` TPOT, `9223.5 tok/s` pure decode, `104.3%` of `vLLM`). Prefill time at `B=64` dropped from `0.567 s` (`25.4%`) to `0.107 s` (`10.8%`). Across `B=1` through `B=64`, M6 reached `103.0%` to `109.0%` of the `vLLM 0.35.0` reference in [a100_vllm_comparison.json](../results/a100_vllm_comparison.json) with `eager_graph_parity=True` on all `6` batch sizes. On the 32-request shared-prefix burst, throughput jumped `2.42x` from `1609.9` (`1.272 s`, `38.1%`) to `3903.8 tok/s` (`0.525 s`, `92.4%` of `vLLM`). About `0.132 s` (`25.1%`) remains in eager chunked-prefill steps.
 
 ## What is missing and what I would build next
 
 These results come from a single-GPU prototype with clear holes left to fill:
 
-- M6 is verified on L4, while the A100-80GB re-benchmark against `a100_vllm_comparison.json` is pending GPU availability. Piecewise CUDA Graphs for mixed prefill steps remain unimplemented if eager dispatch still hurts `Prefix32` on A100-80GB.
+- Piecewise CUDA Graphs for mixed and prefill steps remain unimplemented. They explain the remaining `0.04 s` (`7.6%`) `Prefix32` gap to `vLLM` on A100-80GB (`0.525 s` compared with `0.485 s`).
 - `top_p` without `top_k` still sorts all `151,936` logits inside `logits_to_probs`. Stochastic speculative decoding needs a GPU Gumbel sampler or default `top_k` cap to avoid that sort.
 - Weight and KV quantization (`W4A16` or FP8 KV) are modeled in `roofline.py` (`3.5x` theoretical decode speedup at `B=1`) but not implemented in the Triton kernels or weight loader.

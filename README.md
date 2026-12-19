@@ -88,6 +88,19 @@ On NVIDIA A100-80GB ([a100_vllm_comparison.json](results/a100_vllm_comparison.js
 
 On A100-80GB, `minserve` reached `706.2 tok/s` eager (`2.900 s`, `87.9%` prefix hit rate) and `1609.9 tok/s` with CUDA Graphs (`1.272 s`, `88.2%` hit rate, `63` replays). `vLLM 0.35.0` reached `4224.8 tok/s` (`0.485 s`), so `minserve` achieved `38.1%` of `vLLM`.
 
+On NVIDIA A100-80GB after M6 operator fusion, Split-K decode, batched Triton prefill, and batched sampling ([a100_m6_minserve.json](results/a100_m6_minserve.json), compared against the `vLLM 0.35.0` reference in [a100_vllm_comparison.json](results/a100_vllm_comparison.json) on the same deterministic workload, `seed=2026`):
+
+| Batch size | `minserve` M6 eager (`tok/s`) | `minserve` M6 graph (`tok/s`) | `vLLM 0.35.0` (`tok/s`) | Share of `vLLM` | `minserve` HBM ceiling (%) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 39.1 | 171.5 | 166.4 | 103.0% | 53.3% |
+| 4 | 150.9 | 725.0 | 665.3 | 109.0% | 56.6% |
+| 8 | 297.6 | 1410.3 | 1313.2 | 107.4% | 55.2% |
+| 16 | 605.2 | 2651.0 | 2487.7 | 106.6% | 52.5% |
+| 32 | 1346.7 | 4826.6 | 4614.1 | 104.6% | 49.7% |
+| 64 | 2482.2 | 8289.3 | 7945.4 | 104.3% | 45.8% |
+
+On the A100-80GB shared-prefix burst, M6 reached `966.0 tok/s` eager (`2.120 s`, `88.2%` hit rate) and `3903.8 tok/s` with CUDA Graphs (`0.525 s`, `87.9%` hit rate, `63` replays). That is `92.4%` of `vLLM 0.35.0` (`4224.8 tok/s`) and `2.42x` over v0.1.0.
+
 ### Shared-prefix serving
 
 The workload sent `16` Poisson requests at `10.0 req/s` sharing a `256`-token prefix with `24` to `48` suffix tokens and `48` output tokens.
@@ -112,7 +125,7 @@ In [m4_l4_cudagraph.json](results/m4_l4_cudagraph.json) (`max_num_seqs=16`, `chu
 
 Across `42` test cases covering `fused_rope_and_kv_write` (`T = 1, 16, 128`) and `paged_decode_attention` (`Qwen2.5-3B` and `Qwen3-4B` GQA shapes, `B = 1, 8, 32`, context `64` to `2048`), Triton matched the PyTorch references with `max_diff` `2.26e-6` in `float32` and `3.91e-3` in `bfloat16` ([m3_l4_paged.json](results/m3_l4_paged.json)). At `B=16` and `ctx=1024` in `bfloat16`, `paged_decode_attention` finished in `0.169 ms` compared with `3.318 ms` for the PyTorch gather and SDPA reference (`19.65x` speedup).
 
-The M6 suite in [bench_m6_fusion.py](benchmarks/bench_m6_fusion.py) adds `rms_norm`, `fused_add_rms_norm`, `fused_silu_mul`, GQA head-grouped Split-K `paged_decode_attention`, and batched `paged_prefill_attention` ([l4_m6_kernels.json](results/l4_m6_kernels.json)). All `126` CUDA checks passed with `max_diff` `3.22e-6` in `float32` and `0.0625` in `bfloat16` (1 ULP in `bfloat16` for `|y|` in `[8, 16)` on `fused_silu_mul`). On L4 in `bfloat16`, `paged_decode_attention` ran in `0.154 ms` at `B=1`, `ctx=2048` (`1.92x`) and `0.149 ms` at `B=16`, `ctx=1024` (`23.40x`). Batched `paged_prefill_attention` ran in `0.150 ms` at `B=64`, `q_len=64` (`95.58x`) and `0.246 ms` on `Prefix32` (`51.58x`).
+The M6 suite in [bench_m6_fusion.py](benchmarks/bench_m6_fusion.py) adds `rms_norm`, `fused_add_rms_norm`, `fused_silu_mul`, GQA head-grouped Split-K `paged_decode_attention`, and batched `paged_prefill_attention` ([l4_m6_kernels.json](results/l4_m6_kernels.json)). All `126` CUDA checks passed with `max_diff` `3.22e-6` in `float32` and `0.0625` in `bfloat16` (1 ULP in `bfloat16` for `|y|` in `[8, 16)` on `fused_silu_mul`). On L4 in `bfloat16`, `paged_decode_attention` ran in `0.154 ms` at `B=1`, `ctx=2048` (`1.92x`) and `0.149 ms` at `B=16`, `ctx=1024` (`23.40x`). Batched `paged_prefill_attention` ran in `0.150 ms` at `B=64`, `q_len=64` (`95.58x`) and `0.246 ms` on `Prefix32` (`51.58x`). On A100-80GB ([a100_m6_kernels.json](results/a100_m6_kernels.json)), all `126` CUDA checks passed (`3.22e-6` `float32`, `0.0625` `bfloat16`). Decode attention ran in `0.158 ms` at `B=1`, `ctx=2048` (`1.84x`) and `0.149 ms` at `B=16`, `ctx=1024` (`23.14x`). Prefill attention ran in `0.143 ms` at `B=64`, `q_len=64` (`103.37x`) and `0.227 ms` on `Prefix32` (`56.09x`).
 
 ## Repository layout
 

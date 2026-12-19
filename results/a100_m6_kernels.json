@@ -1,0 +1,30 @@
+{
+  "skipped": false,
+  "device": "NVIDIA A100-SXM4-80GB",
+  "num_checks": 126,
+  "all_passed": true,
+  "max_diff_f32": 3.2186508178710938e-06,
+  "max_diff_bf16": 0.0625,
+  "microbench": {
+    "decode_b1_ctx2048": {
+      "triton_ms": 0.15827600003603948,
+      "pytorch_ref_ms": 0.29162200002019745,
+      "speedup": 1.842490333049831
+    },
+    "decode_b16_ctx1024": {
+      "triton_ms": 0.14906199999131786,
+      "pytorch_ref_ms": 3.448923000007653,
+      "speedup": 23.137506542301434
+    },
+    "prefill_b64_q64": {
+      "triton_ms": 0.14342999998007144,
+      "pytorch_ref_ms": 14.826457000026494,
+      "speedup": 103.37068257747
+    },
+    "prefix32_s256_q36": {
+      "triton_ms": 0.22739600001386862,
+      "pytorch_ref_ms": 12.75495600003751,
+      "speedup": 56.091382430911715
+    }
+  }
+}
