@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from minserve.engine import PagedEngine
+from minserve.kernels.w4a16_ops import W4A16Linear
 from minserve.sampler import SamplingParams
 from minserve.scheduler import PagedSchedulerConfig
 
@@ -151,9 +152,12 @@ def create_app(engine: PagedEngine, model_name: str = "minserve") -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict:
+        has_w4a16 = any(isinstance(m, W4A16Linear) for m in engine.model.modules())
         return {
             "status": "ok",
             "model": model_name,
+            "quantization": "w4a16" if has_w4a16 else None,
+            "kv_cache_dtype": engine.kv_cache.kv_cache_dtype,
             "running_requests": len(engine.scheduler.running),
             "waiting_requests": len(engine.scheduler.waiting),
             "kv_blocks_available": engine.block_manager.num_available_blocks,
@@ -366,6 +370,9 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=2048)
     parser.add_argument("--cudagraph", action="store_true")
     parser.add_argument("--no-prefix-cache", action="store_true")
+    parser.add_argument("--quantize", default="none", choices=["none", "w4a16"])
+    parser.add_argument("--w4a16-group-size", type=int, default=128)
+    parser.add_argument("--kv-cache-dtype", default="auto", choices=["auto", "fp8", "int8"])
     args = parser.parse_args()
 
     sched_cfg = PagedSchedulerConfig(
@@ -378,12 +385,15 @@ def main() -> None:
         enable_prefix_caching=not args.no_prefix_cache,
         use_triton=True,
         use_cudagraph=args.cudagraph,
+        kv_cache_dtype=args.kv_cache_dtype,
     )
     engine = PagedEngine.from_pretrained(
         args.model,
         scheduler_config=sched_cfg,
         dtype=getattr(torch, args.dtype),
         device=args.device,
+        quantize=None if args.quantize == "none" else args.quantize,
+        w4a16_group_size=args.w4a16_group_size,
     )
     app = create_app(engine, model_name=args.model)
     uvicorn.run(app, host=args.host, port=args.port)

@@ -10,6 +10,7 @@ import torch
 from tokenizers import Tokenizer
 
 from minserve.cudagraph import CUDAGraphRunner
+from minserve.kernels.paged_ops import TRITON_AVAILABLE, check_fp8_triton_support
 from minserve.kv_cache import PagedKVCache
 from minserve.model import PagedBatchMetadata, QwenForCausalLM
 from minserve.sampler import SamplingParams, logits_to_probs, sample_next_token
@@ -151,10 +152,18 @@ class _SingleSeqPagedRunner:
         block_size: int = 16,
         use_triton: bool = True,
         use_cudagraph: bool = True,
+        kv_cache_dtype: str = "auto",
     ) -> None:
         self.model = model.eval()
         self.device = next(model.parameters()).device
         self.dtype = next(model.parameters()).dtype
+        if (
+            use_triton
+            and TRITON_AVAILABLE
+            and self.device.type == "cuda"
+            and kv_cache_dtype == "fp8"
+        ):
+            check_fp8_triton_support(self.device)
         self.max_seq_len = max_seq_len
         self.model.model.rotary_emb.ensure_cache(max_seq_len)
         self.block_size = block_size
@@ -167,6 +176,7 @@ class _SingleSeqPagedRunner:
             block_size=block_size,
             dtype=self.dtype,
             device=self.device,
+            kv_cache_dtype=kv_cache_dtype,
         )
         self.block_table: tuple[int, ...] = tuple(range(self.num_blocks))
         self._decode_bt_full = torch.tensor(
@@ -300,6 +310,7 @@ class NeuralDraftProposer:
         block_size: int = 16,
         use_triton: bool = True,
         use_cudagraph: bool = True,
+        kv_cache_dtype: str = "auto",
     ) -> None:
         self.runner = _SingleSeqPagedRunner(
             model=draft_model,
@@ -307,6 +318,7 @@ class NeuralDraftProposer:
             block_size=block_size,
             use_triton=use_triton,
             use_cudagraph=use_cudagraph,
+            kv_cache_dtype=kv_cache_dtype,
         )
 
     def reset(self) -> None:
@@ -415,6 +427,7 @@ class SpeculativeEngine:
         use_triton: bool = True,
         use_cudagraph: bool = True,
         tokenizer: Tokenizer | None = None,
+        kv_cache_dtype: str = "auto",
     ) -> None:
         if num_speculative_tokens < 1:
             raise ValueError("num_speculative_tokens must be >= 1")
@@ -424,6 +437,7 @@ class SpeculativeEngine:
             block_size=block_size,
             use_triton=use_triton,
             use_cudagraph=use_cudagraph,
+            kv_cache_dtype=kv_cache_dtype,
         )
         self.proposer = proposer
         self.num_speculative_tokens = num_speculative_tokens
@@ -443,7 +457,15 @@ class SpeculativeEngine:
         use_triton: bool = True,
         use_cudagraph: bool = True,
         ngram_size: int = 3,
+        quantize: str | None = None,
+        w4a16_group_size: int = 128,
+        kv_cache_dtype: str = "auto",
     ) -> SpeculativeEngine:
+        if quantize not in (None, "w4a16"):
+            raise ValueError(f"Unsupported quantize={quantize!r}; expected None or 'w4a16'")
+        dev = torch.device(device)
+        if use_triton and TRITON_AVAILABLE and dev.type == "cuda" and kv_cache_dtype == "fp8":
+            check_fp8_triton_support(dev)
         local_target = Path(target_model_id_or_dir)
         if local_target.is_dir():
             target_dir = local_target
@@ -456,14 +478,24 @@ class SpeculativeEngine:
                     allow_patterns=["*.json", "*.safetensors", "tokenizer*"],
                 )
             )
-        target_model = QwenForCausalLM.from_pretrained(target_dir, dtype=dtype, device=device)
+        target_model = QwenForCausalLM.from_pretrained(
+            target_dir,
+            dtype=dtype,
+            device=device,
+            quantize=quantize,
+            w4a16_group_size=w4a16_group_size,
+        )
         tok_path = target_dir / "tokenizer.json"
         tokenizer = Tokenizer.from_file(str(tok_path)) if tok_path.exists() else None
 
         proposer: DraftProposer
         if draft_model_id_or_dir is not None:
             draft_model = QwenForCausalLM.from_pretrained(
-                draft_model_id_or_dir, dtype=dtype, device=device
+                draft_model_id_or_dir,
+                dtype=dtype,
+                device=device,
+                quantize=quantize,
+                w4a16_group_size=w4a16_group_size,
             )
             proposer = NeuralDraftProposer(
                 draft_model=draft_model,
@@ -471,6 +503,7 @@ class SpeculativeEngine:
                 block_size=block_size,
                 use_triton=use_triton,
                 use_cudagraph=use_cudagraph,
+                kv_cache_dtype=kv_cache_dtype,
             )
         else:
             proposer = NgramDraftProposer(ngram_size=ngram_size)
@@ -484,6 +517,7 @@ class SpeculativeEngine:
             use_triton=use_triton,
             use_cudagraph=use_cudagraph,
             tokenizer=tokenizer,
+            kv_cache_dtype=kv_cache_dtype,
         )
 
     @torch.inference_mode()

@@ -8,26 +8,46 @@ from minserve.kernels.fused_ops import (
 )
 from minserve.kernels.paged_ops import (
     TRITON_AVAILABLE,
+    check_fp8_triton_support,
+    dequantize_kv_tensor,
     fused_rope_and_kv_write,
     fused_rope_and_kv_write_ref,
     paged_decode_attention,
     paged_decode_attention_ref,
     paged_prefill_attention,
     paged_prefill_attention_ref,
+    quantize_kv_tensor,
+)
+from minserve.kernels.w4a16_ops import (
+    W4A16Linear,
+    dequantize_w4a16_ref,
+    pack_w4a16_weight,
+    resolve_group_size,
+    w4a16_linear,
+    w4a16_linear_ref,
 )
 
 __all__ = [
     "TRITON_AVAILABLE",
+    "W4A16Linear",
+    "check_fp8_triton_support",
+    "dequantize_kv_tensor",
+    "dequantize_w4a16_ref",
     "fused_add_rms_norm",
     "fused_add_rms_norm_ref",
     "fused_rope_and_kv_write",
     "fused_rope_and_kv_write_ref",
     "fused_silu_mul",
     "fused_silu_mul_ref",
+    "pack_w4a16_weight",
     "paged_decode_attention",
     "paged_decode_attention_ref",
     "paged_prefill_attention",
     "paged_prefill_attention_ref",
+    "quantize_kv_tensor",
+    "resolve_group_size",
     "rms_norm",
     "rms_norm_ref",
+    "w4a16_linear",
+    "w4a16_linear_ref",
 ]

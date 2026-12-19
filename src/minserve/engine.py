@@ -14,6 +14,7 @@ from minserve.cudagraph import (
     default_graph_batch_sizes,
     select_graph_batch_size,
 )
+from minserve.kernels.paged_ops import TRITON_AVAILABLE, check_fp8_triton_support
 from minserve.kv_cache import ContiguousKVCache, PagedKVCache, SlotKVCache
 from minserve.model import BatchMetadata, PagedBatchMetadata, QwenForCausalLM
 from minserve.sampler import SamplingParams, sample_batch, sample_next_token
@@ -88,7 +89,11 @@ class MinimalEngine:
         model_id_or_dir: str | Path,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str = "cpu",
+        quantize: str | None = None,
+        w4a16_group_size: int = 128,
     ) -> MinimalEngine:
+        if quantize not in (None, "w4a16"):
+            raise ValueError(f"Unsupported quantize={quantize!r}; expected None or 'w4a16'")
         local_path = Path(model_id_or_dir)
         if local_path.is_dir():
             model_dir = local_path
@@ -101,7 +106,13 @@ class MinimalEngine:
                     allow_patterns=["*.json", "*.safetensors", "tokenizer*"],
                 )
             )
-        model = QwenForCausalLM.from_pretrained(model_dir, dtype=dtype, device=device)
+        model = QwenForCausalLM.from_pretrained(
+            model_dir,
+            dtype=dtype,
+            device=device,
+            quantize=quantize,
+            w4a16_group_size=w4a16_group_size,
+        )
         tok_path = model_dir / "tokenizer.json"
         tokenizer = Tokenizer.from_file(str(tok_path)) if tok_path.exists() else None
         return cls(model=model, tokenizer=tokenizer)
@@ -220,7 +231,11 @@ class ContinuousEngine:
         scheduler_config: SchedulerConfig | None = None,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str = "cpu",
+        quantize: str | None = None,
+        w4a16_group_size: int = 128,
     ) -> ContinuousEngine:
+        if quantize not in (None, "w4a16"):
+            raise ValueError(f"Unsupported quantize={quantize!r}; expected None or 'w4a16'")
         local_path = Path(model_id_or_dir)
         if local_path.is_dir():
             model_dir = local_path
@@ -233,7 +248,13 @@ class ContinuousEngine:
                     allow_patterns=["*.json", "*.safetensors", "tokenizer*"],
                 )
             )
-        model = QwenForCausalLM.from_pretrained(model_dir, dtype=dtype, device=device)
+        model = QwenForCausalLM.from_pretrained(
+            model_dir,
+            dtype=dtype,
+            device=device,
+            quantize=quantize,
+            w4a16_group_size=w4a16_group_size,
+        )
         tok_path = model_dir / "tokenizer.json"
         tokenizer = Tokenizer.from_file(str(tok_path)) if tok_path.exists() else None
         return cls(model=model, scheduler_config=scheduler_config, tokenizer=tokenizer)
@@ -395,6 +416,13 @@ class PagedEngine:
         self.dtype = next(model.parameters()).dtype
 
         sched_cfg = scheduler_config or PagedSchedulerConfig()
+        if (
+            sched_cfg.use_triton
+            and TRITON_AVAILABLE
+            and self.device.type == "cuda"
+            and sched_cfg.kv_cache_dtype == "fp8"
+        ):
+            check_fp8_triton_support(self.device)
         self.model.model.rotary_emb.ensure_cache(sched_cfg.max_model_len)
         self.kv_cache = PagedKVCache.from_config(
             self.model.config,
@@ -402,6 +430,7 @@ class PagedEngine:
             block_size=sched_cfg.block_size,
             dtype=self.dtype,
             device=self.device,
+            kv_cache_dtype=sched_cfg.kv_cache_dtype,
         )
         self.block_manager = BlockManager(
             num_blocks=sched_cfg.num_blocks,
@@ -434,7 +463,20 @@ class PagedEngine:
         scheduler_config: PagedSchedulerConfig | None = None,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str = "cpu",
+        quantize: str | None = None,
+        w4a16_group_size: int = 128,
     ) -> PagedEngine:
+        if quantize not in (None, "w4a16"):
+            raise ValueError(f"Unsupported quantize={quantize!r}; expected None or 'w4a16'")
+        sched_cfg = scheduler_config or PagedSchedulerConfig()
+        dev = torch.device(device)
+        if (
+            sched_cfg.use_triton
+            and TRITON_AVAILABLE
+            and dev.type == "cuda"
+            and sched_cfg.kv_cache_dtype == "fp8"
+        ):
+            check_fp8_triton_support(dev)
         local_path = Path(model_id_or_dir)
         if local_path.is_dir():
             model_dir = local_path
@@ -447,7 +489,13 @@ class PagedEngine:
                     allow_patterns=["*.json", "*.safetensors", "tokenizer*"],
                 )
             )
-        model = QwenForCausalLM.from_pretrained(model_dir, dtype=dtype, device=device)
+        model = QwenForCausalLM.from_pretrained(
+            model_dir,
+            dtype=dtype,
+            device=device,
+            quantize=quantize,
+            w4a16_group_size=w4a16_group_size,
+        )
         tok_path = model_dir / "tokenizer.json"
         tokenizer = Tokenizer.from_file(str(tok_path)) if tok_path.exists() else None
         return cls(model=model, scheduler_config=scheduler_config, tokenizer=tokenizer)

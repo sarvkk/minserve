@@ -18,7 +18,7 @@ uv sync --extra cpu --extra dev --extra server
 uv run pytest -v
 ```
 
-The test run reports `50 passed` across `8` test files.
+The test run reports `91 passed` across `9` test files.
 
 3. Run the linter.
 
@@ -51,10 +51,10 @@ uv run python -m benchmarks.roofline_report --model qwen2.5-3b --gpu L4 --weight
 
 ## Run the OpenAI-compatible HTTP server
 
-1. Start the server on a CUDA GPU with CUDA Graphs enabled, or pass `--device cpu --dtype float32` on CPU.
+1. Start the server on a CUDA GPU with CUDA Graphs enabled, or pass `--device cpu --dtype float32` on CPU. Add `--quantize w4a16 --w4a16-group-size 128` for INT4 weight-only projections and `--kv-cache-dtype int8` (all GPUs including A100) or `--kv-cache-dtype fp8` (Ada and Hopper `sm >= 8.9` only) for 8-bit paged KV caches.
 
 ```bash
-uv run minserve-serve --model Qwen/Qwen2.5-3B-Instruct --cudagraph --port 8000
+uv run minserve-serve --model Qwen/Qwen2.5-3B-Instruct --cudagraph --quantize w4a16 --kv-cache-dtype int8 --port 8000
 ```
 
 2. Check readiness and block allocator stats on `/health`.
@@ -105,7 +105,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-colab start --gpu L4 -s bench
+colab new --gpu L4 -s bench
 colab upload /tmp/minserve.tar.gz /content/minserve.tar.gz -s bench
 
 cat <<'PY' > /tmp/run_bench.py
@@ -166,4 +166,5 @@ colab sessions && colab usage
 | [bench_m4_cudagraph_vllm.py](../benchmarks/bench_m4_cudagraph_vllm.py) | `uv run python -m benchmarks.bench_m4_cudagraph_vllm --batches 1 2 4 --decode-steps 16` | `--model Qwen/Qwen2.5-3B-Instruct --batches 1 2 4 8 16` |
 | [bench_m5_speculative.py](../benchmarks/bench_m5_speculative.py) | `uv run python -m benchmarks.bench_m5_speculative --max-new-tokens 32 --k-values 2 4` | `--target-model Qwen/Qwen2.5-3B-Instruct --draft-model Qwen/Qwen2.5-0.5B-Instruct` |
 | [bench_m6_fusion.py](../benchmarks/bench_m6_fusion.py) | `uv run python -m benchmarks.bench_m6_fusion --device cpu` | `--output /content/m6_kernels.json` |
+| [bench_m7_quant.py](../benchmarks/bench_m7_quant.py) | `uv run python -m benchmarks.bench_m7_quant --device cpu` | `--device cuda --run-model --batches 1,4,8,16,32,64 --output /content/a100_m7_quant.json` |
 | [bench_vllm_comparison.py](../benchmarks/bench_vllm_comparison.py) | `uv run python -m benchmarks.bench_vllm_comparison --runner make-workload --workload /tmp/w.json --output /tmp/o.json --batches 1 2 4 --prompt-len 16 --decode-tokens 16 --prefix-requests 4 --prefix-len 32 --prefix-output-len 16 --vocab-size 256` | Run `--runner make-workload`, `--runner minserve`, `--runner vllm` (in a Python 3.12 `uv` venv), and `--runner merge`. Pass `--batches 1 4 8 16 32 64` on A100-80GB |

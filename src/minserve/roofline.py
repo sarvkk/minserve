@@ -115,6 +115,26 @@ def weight_bytes(cfg: ModelConfig, weight_dtype_bytes: float = 2.0) -> float:
     return parameter_counts(cfg).total_resident * weight_dtype_bytes
 
 
+def w4a16_weight_bytes(
+    cfg: ModelConfig,
+    group_size: int = 128,
+    base_dtype_bytes: float = 2.0,
+) -> float:
+    """Resident weight bytes when body linears use W4A16 (embeddings/lm_head/norms stay float)."""
+    params = parameter_counts(cfg)
+    attn_bias = (
+        cfg.num_hidden_layers
+        * (cfg.num_attention_heads + 2 * cfg.num_key_value_heads)
+        * cfg.resolved_head_dim
+        if cfg.attention_bias
+        else 0
+    )
+    quantized_params = (params.attention - attn_bias) + params.mlp
+    float_params = params.total_resident - quantized_params
+    bytes_per_q4_param = 0.5 + base_dtype_bytes / group_size
+    return float_params * base_dtype_bytes + quantized_params * bytes_per_q4_param
+
+
 def kv_bytes_per_token(cfg: ModelConfig, kv_dtype_bytes: float = 2.0) -> float:
     return (
         2.0

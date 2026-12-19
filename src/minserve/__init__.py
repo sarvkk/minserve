@@ -13,7 +13,14 @@ from minserve.engine import (
     PagedEngine,
     StepStats,
 )
-from minserve.kv_cache import ContiguousKVCache, PagedKVCache, SlotKVCache
+from minserve.kernels.w4a16_ops import W4A16Linear
+from minserve.kv_cache import (
+    SUPPORTED_KV_CACHE_DTYPES,
+    ContiguousKVCache,
+    PagedKVCache,
+    SlotKVCache,
+    resolve_kv_cache_dtype,
+)
 from minserve.model import BatchMetadata, PagedBatchMetadata, QwenForCausalLM
 from minserve.sampler import SamplingParams, logits_to_probs
 from minserve.scheduler import (
@@ -58,6 +65,7 @@ __all__ = [
     "PagedSchedulerConfig",
     "QwenForCausalLM",
     "RadixNode",
+    "SUPPORTED_KV_CACHE_DTYPES",
     "SamplingParams",
     "ScheduledBatch",
     "ScheduledItem",
@@ -70,9 +78,11 @@ __all__ = [
     "SpeculativeMetrics",
     "SpeculativeOutput",
     "StepStats",
+    "W4A16Linear",
     "create_app",
     "default_graph_batch_sizes",
     "logits_to_probs",
+    "resolve_kv_cache_dtype",
     "select_graph_batch_size",
     "verify_draft_tokens",
 ]

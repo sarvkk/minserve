@@ -5,7 +5,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from minserve.block_manager import BlockManager
-from minserve.kv_cache import SlotKVCache
+from minserve.kv_cache import SUPPORTED_KV_CACHE_DTYPES, SlotKVCache
 from minserve.sequence import Sequence, SequenceStatus
 
 
@@ -186,6 +186,7 @@ class PagedSchedulerConfig:
     use_triton: bool = True
     use_cudagraph: bool = False
     cudagraph_batch_sizes: tuple[int, ...] | None = None
+    kv_cache_dtype: str = "auto"
 
     def __post_init__(self) -> None:
         if self.max_num_seqs < 1:
@@ -198,6 +199,11 @@ class PagedSchedulerConfig:
             raise ValueError("block_size must be >= 1")
         if self.num_blocks < 1:
             raise ValueError("num_blocks must be >= 1")
+        if self.kv_cache_dtype not in SUPPORTED_KV_CACHE_DTYPES:
+            raise ValueError(
+                f"Unsupported kv_cache_dtype={self.kv_cache_dtype!r}; "
+                f"expected one of {SUPPORTED_KV_CACHE_DTYPES}"
+            )
 
 
 class PagedScheduler:

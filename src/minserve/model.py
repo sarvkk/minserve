@@ -17,7 +17,14 @@ from minserve.kernels.paged_ops import (
     paged_decode_attention,
     paged_prefill_attention,
 )
+from minserve.kernels.w4a16_ops import W4A16Linear
 from minserve.kv_cache import ContiguousKVCache, PagedKVCache, SlotKVCache
+
+
+def _apply_linear(module: nn.Module, x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
+    if isinstance(module, W4A16Linear):
+        return module(x, use_triton=use_triton)
+    return module(x)
 
 
 @dataclass(frozen=True)
@@ -204,7 +211,9 @@ class QwenAttention(nn.Module):
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
 
-        q, k, v = self.qkv_proj(x).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, k, v = _apply_linear(self.qkv_proj, x).split(
+            [self.q_size, self.kv_size, self.kv_size], dim=-1
+        )
         q = q.view(bsz, seq_len, self.num_heads, self.head_dim)
         k = k.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
         v = v.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
@@ -241,7 +250,7 @@ class QwenAttention(nn.Module):
             )
 
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
-        return self.o_proj(attn_out)
+        return _apply_linear(self.o_proj, attn_out)
 
     def forward_batch(
         self,
@@ -256,7 +265,9 @@ class QwenAttention(nn.Module):
         x: (total_tokens, hidden_size); cos, sin: (total_tokens, head_dim)
         """
         total_tokens = x.shape[0]
-        q, k, v = self.qkv_proj(x).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, k, v = _apply_linear(self.qkv_proj, x).split(
+            [self.q_size, self.kv_size, self.kv_size], dim=-1
+        )
         q = q.view(total_tokens, self.num_heads, self.head_dim)
         k = k.view(total_tokens, self.num_kv_heads, self.head_dim)
         v = v.view(total_tokens, self.num_kv_heads, self.head_dim)
@@ -306,7 +317,7 @@ class QwenAttention(nn.Module):
             attn_packed[offset:end] = out_i[0].transpose(0, 1).contiguous().view(q_len, -1)
             offset = end
 
-        return self.o_proj(attn_packed)
+        return _apply_linear(self.o_proj, attn_packed)
 
     def _run_prefill_attention(
         self,
@@ -344,6 +355,8 @@ class QwenAttention(nn.Module):
             block_tables_t = torch.tensor(padded_bt, dtype=torch.int32, device=q_prefill.device)
             max_q_len = max(meta.prefill_query_lens)
 
+        k_scales = kv_cache.k_scales[self.layer_idx] if kv_cache.k_scales is not None else None
+        v_scales = kv_cache.v_scales[self.layer_idx] if kv_cache.v_scales is not None else None
         return paged_prefill_attention(
             q=q_prefill,
             k_cache=kv_cache.k_cache[self.layer_idx],
@@ -355,6 +368,8 @@ class QwenAttention(nn.Module):
             max_q_len=max_q_len,
             scale=scale,
             use_triton=meta.use_triton,
+            k_scales=k_scales,
+            v_scales=v_scales,
         )
 
     def forward_paged(
@@ -367,7 +382,9 @@ class QwenAttention(nn.Module):
     ) -> torch.Tensor:
         """Packed paged attention: fused RoPE+KV write, batched paged decode & prefill."""
         total_tokens = x.shape[0]
-        q, k, v = self.qkv_proj(x).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, k, v = _apply_linear(self.qkv_proj, x, use_triton=meta.use_triton).split(
+            [self.q_size, self.kv_size, self.kv_size], dim=-1
+        )
         q = q.view(total_tokens, self.num_heads, self.head_dim)
         k = k.view(total_tokens, self.num_kv_heads, self.head_dim)
         v = v.view(total_tokens, self.num_kv_heads, self.head_dim)
@@ -376,6 +393,9 @@ class QwenAttention(nn.Module):
             q = self.q_norm(q, use_triton=meta.use_triton)
         if self.k_norm is not None:
             k = self.k_norm(k, use_triton=meta.use_triton)
+
+        k_scales = kv_cache.k_scales[self.layer_idx] if kv_cache.k_scales is not None else None
+        v_scales = kv_cache.v_scales[self.layer_idx] if kv_cache.v_scales is not None else None
 
         q = fused_rope_and_kv_write(
             q=q,
@@ -387,6 +407,8 @@ class QwenAttention(nn.Module):
             v_cache=kv_cache.v_cache[self.layer_idx],
             slot_mapping=meta.slot_mapping,
             use_triton=meta.use_triton,
+            k_scales=k_scales,
+            v_scales=v_scales,
         )
 
         scale = 1.0 / math.sqrt(self.head_dim)
@@ -403,15 +425,23 @@ class QwenAttention(nn.Module):
                 context_lens=meta.decode_context_lens,
                 scale=scale,
                 use_triton=meta.use_triton,
+                k_scales=k_scales,
+                v_scales=v_scales,
             )
-            return self.o_proj(dec_out.reshape(total_tokens, -1))
+            return _apply_linear(
+                self.o_proj, dec_out.reshape(total_tokens, -1), use_triton=meta.use_triton
+            )
 
         if n_dec == 0 and has_prefill:
             prefill_out = self._run_prefill_attention(q, kv_cache, meta, scale)
-            return self.o_proj(prefill_out.reshape(total_tokens, -1))
+            return _apply_linear(
+                self.o_proj, prefill_out.reshape(total_tokens, -1), use_triton=meta.use_triton
+            )
 
         if n_dec == 0 and not has_prefill:
-            return self.o_proj(x.new_empty((0, self.q_size)))
+            return _apply_linear(
+                self.o_proj, x.new_empty((0, self.q_size)), use_triton=meta.use_triton
+            )
 
         assert meta.decode_block_tables is not None and meta.decode_context_lens is not None
         attn_packed = torch.empty((total_tokens, self.q_size), dtype=q.dtype, device=q.device)
@@ -423,11 +453,13 @@ class QwenAttention(nn.Module):
             context_lens=meta.decode_context_lens,
             scale=scale,
             use_triton=meta.use_triton,
+            k_scales=k_scales,
+            v_scales=v_scales,
         )
         attn_packed[:n_dec] = dec_out.reshape(n_dec, -1)
         prefill_out = self._run_prefill_attention(q[n_dec:], kv_cache, meta, scale)
         attn_packed[n_dec:] = prefill_out.reshape(total_tokens - n_dec, -1)
-        return self.o_proj(attn_packed)
+        return _apply_linear(self.o_proj, attn_packed, use_triton=meta.use_triton)
 
 
 class SwiGLUMLP(nn.Module):
@@ -439,7 +471,9 @@ class SwiGLUMLP(nn.Module):
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
-        return self.down_proj(fused_silu_mul(self.gate_up_proj(x), use_triton=use_triton))
+        gu = _apply_linear(self.gate_up_proj, x, use_triton=use_triton)
+        act = fused_silu_mul(gu, use_triton=use_triton)
+        return _apply_linear(self.down_proj, act, use_triton=use_triton)
 
 
 class QwenDecoderLayer(nn.Module):
@@ -757,13 +791,52 @@ class QwenForCausalLM(nn.Module):
 
         self.load_hf_state_dict(loaded)
 
+    def quantize_w4a16(self, group_size: int = 128) -> QwenForCausalLM:
+        """Replace transformer body linears with packed W4A16Linear (embeddings/lm_head float)."""
+        has_cuda = False
+        for layer in self.model.layers:
+            assert isinstance(layer, QwenDecoderLayer)
+            for parent, attr in (
+                (layer.self_attn, "qkv_proj"),
+                (layer.self_attn, "o_proj"),
+                (layer.mlp, "gate_up_proj"),
+                (layer.mlp, "down_proj"),
+            ):
+                mod = getattr(parent, attr)
+                if isinstance(mod, nn.Linear):
+                    if mod.weight.is_cuda:
+                        has_cuda = True
+                    setattr(parent, attr, W4A16Linear.from_linear(mod, group_size=group_size))
+        if has_cuda:
+            torch.cuda.empty_cache()
+        return self
+
+    def weight_memory_bytes(self) -> int:
+        """Total resident weight bytes (deduped tied parameters + W4A16 packed buffers)."""
+        seen: set[int] = set()
+        total = 0
+        for param in self.parameters():
+            ptr = param.data_ptr()
+            if ptr not in seen:
+                seen.add(ptr)
+                total += param.numel() * param.element_size()
+        for mod in self.modules():
+            if isinstance(mod, W4A16Linear):
+                total += mod.weight_bytes()
+        return total
+
     @classmethod
     def from_pretrained(
         cls,
         model_id_or_dir: str | Path,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str = "cpu",
+        quantize: str | None = None,
+        w4a16_group_size: int = 128,
     ) -> QwenForCausalLM:
+        if quantize not in (None, "w4a16"):
+            raise ValueError(f"Unsupported quantize={quantize!r}; expected None or 'w4a16'")
+
         local_path = Path(model_id_or_dir)
         if local_path.is_dir():
             model_dir = local_path
@@ -780,4 +853,7 @@ class QwenForCausalLM(nn.Module):
         config = ModelConfig.from_json(model_dir / "config.json")
         model = cls(config)
         model.load_safetensors(model_dir)
-        return model.to(device=device, dtype=dtype).eval()
+        model = model.to(device=device, dtype=dtype).eval()
+        if quantize == "w4a16":
+            model.quantize_w4a16(group_size=w4a16_group_size)
+        return model

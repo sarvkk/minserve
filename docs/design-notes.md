@@ -2,7 +2,7 @@
 
 `minserve` separates correctness verification from GPU performance profiling. Every scheduler transition, Radix block invariant, CUDA Graph padding path, and Triton kernel has a pure-PyTorch reference path that runs on CPU.
 
-The local environment installs a 212 MB CPU-only PyTorch wheel and runs `50` unit, parity, and statistical tests against HuggingFace `transformers` on a 2-layer tiny config. Remote NVIDIA L4 and A100-80GB GPU sessions run only for Triton compilation, CUDA Graph capture, and real-weight benchmarks on `Qwen/Qwen2.5-3B-Instruct`.
+The local environment installs a 212 MB CPU-only PyTorch wheel and runs `91` unit, parity, and statistical tests against HuggingFace `transformers` on a 2-layer tiny config. Remote NVIDIA L4 and A100-80GB GPU sessions run only for Triton compilation, CUDA Graph capture, and real-weight benchmarks on `Qwen/Qwen2.5-3B-Instruct`.
 
 ## What the L4 roofline predicted and what actually happened
 
@@ -96,10 +96,26 @@ On L4 ([l4_m6_minserve.json](../results/l4_m6_minserve.json)), `minserve` with C
 
 On A100-80GB ([a100_m6_minserve.json](../results/a100_m6_minserve.json), [a100_m6_kernels.json](../results/a100_m6_kernels.json)), `B=1` jumped `1.43x` from `119.7` to `171.5 tok/s` (`5.69 ms` TPOT, `53.3%` HBM, `103.0%` of `vLLM 0.35.0`). At `B=64`, throughput jumped `2.26x` from `3675.1` to `8289.3 tok/s` (`6.94 ms` TPOT, `9223.5 tok/s` pure decode, `104.3%` of `vLLM`). Prefill time at `B=64` dropped from `0.567 s` (`25.4%`) to `0.107 s` (`10.8%`). Across `B=1` through `B=64`, M6 reached `103.0%` to `109.0%` of the `vLLM 0.35.0` reference in [a100_vllm_comparison.json](../results/a100_vllm_comparison.json) with `eager_graph_parity=True` on all `6` batch sizes. On the 32-request shared-prefix burst, throughput jumped `2.42x` from `1609.9` (`1.272 s`, `38.1%`) to `3903.8 tok/s` (`0.525 s`, `92.4%` of `vLLM`). About `0.132 s` (`25.1%`) remains in eager chunked-prefill steps.
 
+## Breaking past the bfloat16 HBM ceiling with W4A16 and 8-bit KV (M7)
+
+Once M6 eliminated dispatch stalls and unfused layer ops, single-request decode again became bounded by reading `6.17 GB` of `bfloat16` weights per token. [w4a16_ops.py](../src/minserve/kernels/w4a16_ops.py) adds symmetric unsigned-offset INT4 weight-only quantization (`group_size=128` by default, keeping embeddings, `lm_head`, norms, and attention biases in `bfloat16`), cutting resident `Qwen2.5-3B` weights to `2.05 GB` (`3.01x`).
+
+Three implementation details govern correctness and occupancy:
+
+- Packed weights use a transposed `(K // 8, N)` `int32` layout (`N`-contiguous) so warp loads across output columns coalesce cleanly. Packing uses `torch.bitwise_or` rather than summation to avoid signed bit-31 overflow.
+- Small `M` GEMVs (`M <= 8`) on narrower projections (`o_proj`, `down_proj`, `qkv_proj`) under-fill GPU SMs without Split-K. `_select_split_k` depends only on static `(M, N, K)` shapes so CUDA Graph capture and replay stay valid. `M == 1` uses `_w4a16_gemv_splitk_kernel` (scalar `float32` `tl.sum`), while `M > 1` uses `_w4a16_gemm_kernel` (`tl.dot` on Tensor Cores), which explains why `B=4` TPOT (`11.13 ms`) beats `B=1` (`11.59 ms`) on L4.
+- Triton `float8e4nv` casts require Ada or Hopper (`sm >= 8.9`) and fail to compile on Ampere A100 (`sm_80`). [paged_ops.py](../src/minserve/kernels/paged_ops.py) gates `fp8` KV caches behind `check_fp8_triton_support` and adds symmetric per-token-per-head `int8` KV with identical `1.94x` compression (`48.4%` VRAM saved including `float32` scales) that runs on every CUDA GPU. `int8` quantization uses round-half-away-from-zero in both PyTorch and Triton, and attention kernels dequantize through `tl.float32` before casting to the query dtype.
+
+The first L4 kernel microbenchmark hit two measurement traps. `qkv_proj` (`10.5 MB`), `o_proj` (`8.4 MB`), and `down_proj` (`45.1 MB`) in `bfloat16` fit inside L4's `48 MB` L2 cache, and wall-clock timing included roughly `115 us` of eager Python Triton launch overhead across Split-K and reduction launches. Switching [bench_m7_quant.py](../benchmarks/bench_m7_quant.py) to `torch.cuda.Event` timing with a `64 MiB` L2 cache flush exposed the true HBM speedups: `2.29x` to `3.01x` at `M=1` and up to `3.55x` on `gate_up_proj` at `M=64` (exceeding L2).
+
+In [l4_m7_quant.json](../results/l4_m7_quant.json), all `130` CUDA checks passed (`6.91e-6` `float32`, `0.03125` `bfloat16`, `max_kv_ulp_diff=1` for `int8` and `fp8`). Single-request L4 throughput jumped `2.14x` from `39.3` to `84.2 tok/s` (`86.3 tok/s` pure decode, `11.59 ms` TPOT), exceeding the `48.6 tok/s` `bfloat16` HBM ceiling. Peak gain reached `2.27x` at `B=4` (`153.2` to `348.4 tok/s`).
+
+Two trade-offs remain visible in the L4 data. On `long_b16_p1024`, pure decode jumped `2.08x` with `int8` KV (`554.6` to `1153.8 tok/s`, note that the archived L4 JSON used total `(decode_tokens - 1)` for `decode_tok_s` across chunked prefill steps, slightly inflating all four `long_b16_p1024` decode rates by roughly `3%`), while prefill slowed `1.51x` (`1.958 s` to `2.961 s`) because unpacking INT4 inside a fixed-tile Triton GEMM loses to compute-bound `bfloat16` cuBLAS at large `M`. Naive symmetric round-to-nearest INT4 also degrades instruction quality on 3B without AWQ or GPTQ activation-aware scaling.
+
 ## What is missing and what I would build next
 
 These results come from a single-GPU prototype with clear holes left to fill:
 
 - Piecewise CUDA Graphs for mixed and prefill steps remain unimplemented. They explain the remaining `0.04 s` (`7.6%`) `Prefix32` gap to `vLLM` on A100-80GB (`0.525 s` compared with `0.485 s`).
 - `top_p` without `top_k` still sorts all `151,936` logits inside `logits_to_probs`. Stochastic speculative decoding needs a GPU Gumbel sampler or default `top_k` cap to avoid that sort.
-- Weight and KV quantization (`W4A16` or FP8 KV) are modeled in `roofline.py` (`3.5x` theoretical decode speedup at `B=1`) but not implemented in the Triton kernels or weight loader.
+- `W4A16` needs a compute-bound large-`M` prefill path (dequantizing into a scratch `bfloat16` buffer for cuBLAS or a Marlin-style kernel) to avoid the `1.51x` prefill slowdown on long prompts, plus AWQ or GPTQ scale loading for production 4-bit quality.

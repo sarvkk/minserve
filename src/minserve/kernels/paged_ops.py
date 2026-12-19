@@ -13,10 +13,92 @@ except ImportError:
     tl = None  # type: ignore[assignment]
     TRITON_AVAILABLE = False
 
+FP8_MAX = 448.0
+INT8_MAX = 127.0
+
+
+def _kv_quant_mode(cache_dtype: torch.dtype) -> int:
+    """Return 0 for unquantized float KV, 1 for float8_e4m3fn, 2 for int8."""
+    if cache_dtype == torch.float8_e4m3fn:
+        return 1
+    if cache_dtype == torch.int8:
+        return 2
+    if cache_dtype in (torch.float16, torch.bfloat16, torch.float32):
+        return 0
+    raise ValueError(f"Unsupported KV cache dtype: {cache_dtype}")
+
+
+def check_fp8_triton_support(device: torch.device) -> None:
+    """Require Ada/Hopper (sm >= 8.9) for native Triton float8e4nv instructions."""
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) < (8, 9):
+        major, minor = torch.cuda.get_device_capability(device)
+        raise RuntimeError(
+            f"FP8 KV cache Triton kernels require Ada/Hopper (sm >= 8.9), got sm_{major}{minor}. "
+            "Use kv_cache_dtype='int8' on Ampere/A100 GPUs."
+        )
+
+
+_check_fp8_triton_support = check_fp8_triton_support
+
+
+def _round_half_away_from_zero(x: torch.Tensor) -> torch.Tensor:
+    return torch.where(x >= 0.0, torch.floor(x + 0.5), torch.ceil(x - 0.5))
+
+
+def quantize_kv_tensor(
+    x: torch.Tensor, cache_dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token-per-head symmetric dynamic quantization along the last dimension."""
+    mode = _kv_quant_mode(cache_dtype)
+    if mode == 0:
+        raise ValueError(f"quantize_kv_tensor expects fp8 or int8 dtype, got {cache_dtype}")
+    qmax = FP8_MAX if mode == 1 else INT8_MAX
+    x_f = x.to(torch.float32)
+    amax = x_f.abs().amax(dim=-1)
+    scale = (amax / qmax).clamp(min=1e-12)
+    scaled = (x_f / scale.unsqueeze(-1)).clamp(-qmax, qmax)
+    if mode == 2:
+        q = _round_half_away_from_zero(scaled).to(torch.int8)
+    else:
+        q = scaled.to(cache_dtype)
+    return q, scale
+
+
+def dequantize_kv_tensor(
+    q: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Dequantize per-token-per-head quantized KV tensor using float32 scales."""
+    return (q.to(torch.float32) * scale.unsqueeze(-1)).to(out_dtype)
+
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     half = x.shape[-1] // 2
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _validate_kv_scales(
+    kv_mode: int,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scales: torch.Tensor | None,
+    v_scales: torch.Tensor | None,
+) -> None:
+    if kv_mode == 0:
+        return
+    if k_scales is None or v_scales is None:
+        raise ValueError("k_scales and v_scales are required for quantized (fp8/int8) KV caches")
+    if k_scales.shape != k_cache.shape[:3]:
+        raise ValueError(
+            f"Expected k_scales shape {tuple(k_cache.shape[:3])}, got {tuple(k_scales.shape)}"
+        )
+    if v_scales.shape != v_cache.shape[:3]:
+        raise ValueError(
+            f"Expected v_scales shape {tuple(v_cache.shape[:3])}, got {tuple(v_scales.shape)}"
+        )
+    if k_scales.dtype != torch.float32 or v_scales.dtype != torch.float32:
+        raise ValueError(
+            f"Expected float32 k_scales/v_scales, got {k_scales.dtype} and {v_scales.dtype}"
+        )
 
 
 def fused_rope_and_kv_write_ref(
@@ -28,6 +110,8 @@ def fused_rope_and_kv_write_ref(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """PyTorch reference for fused NeoX RoPE + scatter write to PagedKVCache.
 
@@ -36,7 +120,13 @@ def fused_rope_and_kv_write_ref(
       cos, sin: (T, D)
       k_cache, v_cache: (num_blocks, H_kv, block_size, D)
       slot_mapping: (T,)
+      k_scales, v_scales (optional, fp8/int8): (num_blocks, H_kv, block_size) float32
     """
+    kv_mode = _kv_quant_mode(k_cache.dtype)
+    if v_cache.dtype != k_cache.dtype:
+        raise ValueError(f"k_cache.dtype ({k_cache.dtype}) != v_cache.dtype ({v_cache.dtype})")
+    _validate_kv_scales(kv_mode, k_cache, v_cache, k_scales, v_scales)
+
     if q.shape[0] == 0:
         return q.clone()
 
@@ -45,7 +135,7 @@ def fused_rope_and_kv_write_ref(
     q_f = q.to(torch.float32)
     k_f = k.to(torch.float32)
     q_rot = ((q_f * cos_f) + (_rotate_half(q_f) * sin_f)).to(q.dtype)
-    k_rot = ((k_f * cos_f) + (_rotate_half(k_f) * sin_f)).to(k_cache.dtype)
+    k_rot_f = (k_f * cos_f) + (_rotate_half(k_f) * sin_f)
 
     valid = slot_mapping >= 0
     if bool(valid.any()):
@@ -53,8 +143,17 @@ def fused_rope_and_kv_write_ref(
         slots = slot_mapping[valid].to(torch.long)
         block_ids = torch.div(slots, block_size, rounding_mode="floor")
         block_offs = slots % block_size
-        k_cache[block_ids, :, block_offs, :] = k_rot[valid]
-        v_cache[block_ids, :, block_offs, :] = v[valid].to(v_cache.dtype)
+        if kv_mode == 0:
+            k_cache[block_ids, :, block_offs, :] = k_rot_f[valid].to(k_cache.dtype)
+            v_cache[block_ids, :, block_offs, :] = v[valid].to(v_cache.dtype)
+        else:
+            assert k_scales is not None and v_scales is not None
+            k_q, k_s = quantize_kv_tensor(k_rot_f[valid], k_cache.dtype)
+            v_q, v_s = quantize_kv_tensor(v[valid], v_cache.dtype)
+            k_cache[block_ids, :, block_offs, :] = k_q
+            v_cache[block_ids, :, block_offs, :] = v_q
+            k_scales[block_ids, :, block_offs] = k_s.to(k_scales.dtype)
+            v_scales[block_ids, :, block_offs] = v_s.to(v_scales.dtype)
     return q_rot
 
 
@@ -65,15 +164,15 @@ def paged_decode_attention_ref(
     block_tables: torch.Tensor,
     context_lens: torch.Tensor,
     scale: float,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """PyTorch reference for GQA-aware paged decode attention.
+    """PyTorch reference for GQA-aware paged decode attention (supports fp8/int8 KV)."""
+    kv_mode = _kv_quant_mode(k_cache.dtype)
+    if v_cache.dtype != k_cache.dtype:
+        raise ValueError(f"k_cache.dtype ({k_cache.dtype}) != v_cache.dtype ({v_cache.dtype})")
+    _validate_kv_scales(kv_mode, k_cache, v_cache, k_scales, v_scales)
 
-    Shapes:
-      q: (B_dec, H_q, D)
-      k_cache, v_cache: (num_blocks, H_kv, block_size, D)
-      block_tables: (B_dec, max_num_blocks_per_seq)
-      context_lens: (B_dec,)
-    """
     bsz, num_q_heads, head_dim = q.shape
     if bsz == 0:
         return torch.empty_like(q)
@@ -100,6 +199,21 @@ def paged_decode_attention_ref(
             .permute(1, 0, 2, 3)
             .reshape(num_kv_heads, -1, head_dim)[:, :ctx_len, :]
         )
+        if kv_mode != 0:
+            assert k_scales is not None and v_scales is not None
+            ks_seq = (
+                k_scales.index_select(0, blk_ids)
+                .permute(1, 0, 2)
+                .reshape(num_kv_heads, -1)[:, :ctx_len]
+            )
+            vs_seq = (
+                v_scales.index_select(0, blk_ids)
+                .permute(1, 0, 2)
+                .reshape(num_kv_heads, -1)[:, :ctx_len]
+            )
+            k_seq = dequantize_kv_tensor(k_seq, ks_seq, q.dtype)
+            v_seq = dequantize_kv_tensor(v_seq, vs_seq, q.dtype)
+
         q_i = q[i].unsqueeze(0).unsqueeze(2)  # (1, H_q, 1, D)
         out_i = F.scaled_dot_product_attention(
             q_i,
@@ -124,9 +238,16 @@ def paged_prefill_attention_ref(
     block_tables: torch.Tensor,
     max_q_len: int,
     scale: float,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """PyTorch reference for batched ragged paged prefill attention."""
+    """PyTorch reference for batched ragged paged prefill attention (supports fp8/int8 KV)."""
     del max_q_len
+    kv_mode = _kv_quant_mode(k_cache.dtype)
+    if v_cache.dtype != k_cache.dtype:
+        raise ValueError(f"k_cache.dtype ({k_cache.dtype}) != v_cache.dtype ({v_cache.dtype})")
+    _validate_kv_scales(kv_mode, k_cache, v_cache, k_scales, v_scales)
+
     if q.shape[0] == 0 or kv_lens.numel() == 0:
         return torch.empty_like(q)
 
@@ -158,6 +279,21 @@ def paged_prefill_attention_ref(
             .permute(1, 0, 2, 3)
             .reshape(num_kv_heads, -1, head_dim)[:, :kv_len, :]
         )
+        if kv_mode != 0:
+            assert k_scales is not None and v_scales is not None
+            ks_seq = (
+                k_scales.index_select(0, blk_ids)
+                .permute(1, 0, 2)
+                .reshape(num_kv_heads, -1)[:, :kv_len]
+            )
+            vs_seq = (
+                v_scales.index_select(0, blk_ids)
+                .permute(1, 0, 2)
+                .reshape(num_kv_heads, -1)[:, :kv_len]
+            )
+            k_seq = dequantize_kv_tensor(k_seq, ks_seq, q.dtype)
+            v_seq = dequantize_kv_tensor(v_seq, vs_seq, q.dtype)
+
         q_i = q[q_start:q_end].transpose(0, 1).unsqueeze(0)
         if start_pos == 0 and kv_len == q_len:
             out_i = F.scaled_dot_product_attention(
@@ -198,6 +334,8 @@ if TRITON_AVAILABLE:
         q_out_ptr,
         k_cache_ptr,
         v_cache_ptr,
+        k_scales_ptr,
+        v_scales_ptr,
         slot_mapping_ptr,
         sq_t,
         sq_h,
@@ -215,11 +353,18 @@ if TRITON_AVAILABLE:
         svc_b,
         svc_h,
         svc_s,
+        sks_b,
+        sks_h,
+        sks_s,
+        svs_b,
+        svs_h,
+        svs_s,
         sslot_t,
         NUM_KV_HEADS: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         HALF_D: tl.constexpr,
         BLOCK_HALF_D: tl.constexpr,
+        KV_QUANT_MODE: tl.constexpr,
     ) -> None:
         tok_idx = tl.program_id(0)
         head_idx = tl.program_id(1)
@@ -258,25 +403,87 @@ if TRITON_AVAILABLE:
                 k_rot1 = k1 * c1 - k2 * s1
                 k_rot2 = k2 * c2 + k1 * s2
 
-                kc_base = k_cache_ptr + block_id * skc_b + head_idx * skc_h + block_off * skc_s
-                tl.store(kc_base + offs, k_rot1.to(k_cache_ptr.dtype.element_ty), mask=mask)
-                tl.store(
-                    kc_base + HALF_D + offs, k_rot2.to(k_cache_ptr.dtype.element_ty), mask=mask
-                )
-
                 v_base = v_ptr + tok_idx * sv_t + head_idx * sv_h
                 v1 = tl.load(v_base + offs, mask=mask, other=0.0)
                 v2 = tl.load(v_base + HALF_D + offs, mask=mask, other=0.0)
 
+                kc_base = k_cache_ptr + block_id * skc_b + head_idx * skc_h + block_off * skc_s
                 vc_base = v_cache_ptr + block_id * svc_b + head_idx * svc_h + block_off * svc_s
-                tl.store(vc_base + offs, v1.to(v_cache_ptr.dtype.element_ty), mask=mask)
-                tl.store(vc_base + HALF_D + offs, v2.to(v_cache_ptr.dtype.element_ty), mask=mask)
+
+                if KV_QUANT_MODE == 0:
+                    tl.store(kc_base + offs, k_rot1.to(k_cache_ptr.dtype.element_ty), mask=mask)
+                    tl.store(
+                        kc_base + HALF_D + offs,
+                        k_rot2.to(k_cache_ptr.dtype.element_ty),
+                        mask=mask,
+                    )
+                    tl.store(vc_base + offs, v1.to(v_cache_ptr.dtype.element_ty), mask=mask)
+                    tl.store(
+                        vc_base + HALF_D + offs,
+                        v2.to(v_cache_ptr.dtype.element_ty),
+                        mask=mask,
+                    )
+                else:
+                    qmax = 448.0 if KV_QUANT_MODE == 1 else 127.0
+                    k_amax = tl.maximum(
+                        tl.max(tl.where(mask, tl.abs(k_rot1), 0.0), axis=0),
+                        tl.max(tl.where(mask, tl.abs(k_rot2), 0.0), axis=0),
+                    )
+                    k_scale = tl.maximum(k_amax / qmax, 1e-12)
+                    k_inv = 1.0 / k_scale
+                    k_s1 = tl.minimum(tl.maximum(k_rot1 * k_inv, -qmax), qmax)
+                    k_s2 = tl.minimum(tl.maximum(k_rot2 * k_inv, -qmax), qmax)
+
+                    v1_f = v1.to(tl.float32)
+                    v2_f = v2.to(tl.float32)
+                    v_amax = tl.maximum(
+                        tl.max(tl.where(mask, tl.abs(v1_f), 0.0), axis=0),
+                        tl.max(tl.where(mask, tl.abs(v2_f), 0.0), axis=0),
+                    )
+                    v_scale = tl.maximum(v_amax / qmax, 1e-12)
+                    v_inv = 1.0 / v_scale
+                    v_s1 = tl.minimum(tl.maximum(v1_f * v_inv, -qmax), qmax)
+                    v_s2 = tl.minimum(tl.maximum(v2_f * v_inv, -qmax), qmax)
+
+                    if KV_QUANT_MODE == 2:
+                        k_q1 = tl.where(
+                            k_s1 >= 0.0, tl.floor(k_s1 + 0.5), tl.ceil(k_s1 - 0.5)
+                        ).to(tl.int8)
+                        k_q2 = tl.where(
+                            k_s2 >= 0.0, tl.floor(k_s2 + 0.5), tl.ceil(k_s2 - 0.5)
+                        ).to(tl.int8)
+                        v_q1 = tl.where(
+                            v_s1 >= 0.0, tl.floor(v_s1 + 0.5), tl.ceil(v_s1 - 0.5)
+                        ).to(tl.int8)
+                        v_q2 = tl.where(
+                            v_s2 >= 0.0, tl.floor(v_s2 + 0.5), tl.ceil(v_s2 - 0.5)
+                        ).to(tl.int8)
+                    else:
+                        k_q1 = k_s1.to(k_cache_ptr.dtype.element_ty)
+                        k_q2 = k_s2.to(k_cache_ptr.dtype.element_ty)
+                        v_q1 = v_s1.to(v_cache_ptr.dtype.element_ty)
+                        v_q2 = v_s2.to(v_cache_ptr.dtype.element_ty)
+
+                    tl.store(kc_base + offs, k_q1, mask=mask)
+                    tl.store(kc_base + HALF_D + offs, k_q2, mask=mask)
+                    tl.store(vc_base + offs, v_q1, mask=mask)
+                    tl.store(vc_base + HALF_D + offs, v_q2, mask=mask)
+                    tl.store(
+                        k_scales_ptr + block_id * sks_b + head_idx * sks_h + block_off * sks_s,
+                        k_scale,
+                    )
+                    tl.store(
+                        v_scales_ptr + block_id * svs_b + head_idx * svs_h + block_off * svs_s,
+                        v_scale,
+                    )
 
     @triton.jit
     def _paged_decode_attn_gqa_kernel(
         q_ptr,
         k_cache_ptr,
         v_cache_ptr,
+        k_scales_ptr,
+        v_scales_ptr,
         block_tables_ptr,
         context_lens_ptr,
         out_ptr,
@@ -289,6 +496,12 @@ if TRITON_AVAILABLE:
         svc_b,
         svc_h,
         svc_s,
+        sks_b,
+        sks_h,
+        sks_s,
+        svs_b,
+        svs_h,
+        svs_s,
         sbt_b,
         sbt_k,
         sctx_b,
@@ -300,6 +513,7 @@ if TRITON_AVAILABLE:
         BLOCK_S: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        KV_QUANT_MODE: tl.constexpr,
     ) -> None:
         seq_idx = tl.program_id(0)
         kv_head_idx = tl.program_id(1)
@@ -322,7 +536,9 @@ if TRITON_AVAILABLE:
             q_ptrs,
             mask=g_mask[:, None] & d_mask[None, :],
             other=0.0,
-        ).to(k_cache_ptr.dtype.element_ty)
+        )
+        if KV_QUANT_MODE == 0:
+            q_mat = q_mat.to(k_cache_ptr.dtype.element_ty)
 
         m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
@@ -353,13 +569,42 @@ if TRITON_AVAILABLE:
                     + d_offs[None, :]
                 )
 
-                k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
-                v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+                if KV_QUANT_MODE == 2:
+                    k_blk = tl.load(k_ptrs, mask=kv_mask, other=0)
+                    v_blk = tl.load(v_ptrs, mask=kv_mask, other=0)
+                else:
+                    k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                    v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
 
-                scores = (
-                    tl.dot(q_mat, tl.trans(k_blk), out_dtype=tl.float32, input_precision="ieee")
-                    * scale
-                )
+                if KV_QUANT_MODE == 0:
+                    scores = (
+                        tl.dot(
+                            q_mat,
+                            tl.trans(k_blk),
+                            out_dtype=tl.float32,
+                            input_precision="ieee",
+                        )
+                        * scale
+                    )
+                else:
+                    k_s = tl.load(
+                        k_scales_ptr + phys_block * sks_b + kv_head_idx * sks_h + s_offs * sks_s,
+                        mask=tok_mask,
+                        other=0.0,
+                    )
+                    v_s = tl.load(
+                        v_scales_ptr + phys_block * svs_b + kv_head_idx * svs_h + s_offs * svs_s,
+                        mask=tok_mask,
+                        other=0.0,
+                    )
+                    k_deq = k_blk.to(tl.float32).to(q_mat.dtype)
+                    scores = tl.dot(
+                        q_mat,
+                        tl.trans(k_deq),
+                        out_dtype=tl.float32,
+                        input_precision="ieee",
+                    ) * (scale * k_s[None, :])
+
                 scores = tl.where(tok_mask[None, :], scores, -float("inf"))
 
                 m_blk = tl.max(scores, axis=1)
@@ -368,9 +613,21 @@ if TRITON_AVAILABLE:
                 alpha = tl.where(m_new > -float("inf"), tl.exp(m_i - m_safe), 0.0)
                 p = tl.where(tok_mask[None, :], tl.exp(scores - m_safe[:, None]), 0.0)
                 l_i = l_i * alpha + tl.sum(p, axis=1)
-                acc = acc * alpha[:, None] + tl.dot(
-                    p.to(v_blk.dtype), v_blk, out_dtype=tl.float32, input_precision="ieee"
-                )
+                if KV_QUANT_MODE == 0:
+                    acc = acc * alpha[:, None] + tl.dot(
+                        p.to(v_blk.dtype),
+                        v_blk,
+                        out_dtype=tl.float32,
+                        input_precision="ieee",
+                    )
+                else:
+                    v_deq = (v_blk.to(tl.float32) * v_s[:, None]).to(q_mat.dtype)
+                    acc = acc * alpha[:, None] + tl.dot(
+                        p.to(q_mat.dtype),
+                        v_deq,
+                        out_dtype=tl.float32,
+                        input_precision="ieee",
+                    )
                 m_i = m_new
 
         l_safe = tl.where(l_i > 0.0, l_i, 1.0)
@@ -388,6 +645,8 @@ if TRITON_AVAILABLE:
         q_ptr,
         k_cache_ptr,
         v_cache_ptr,
+        k_scales_ptr,
+        v_scales_ptr,
         block_tables_ptr,
         context_lens_ptr,
         mid_acc_ptr,
@@ -402,6 +661,12 @@ if TRITON_AVAILABLE:
         svc_b,
         svc_h,
         svc_s,
+        sks_b,
+        sks_h,
+        sks_s,
+        svs_b,
+        svs_h,
+        svs_s,
         sbt_b,
         sbt_k,
         sctx_b,
@@ -421,6 +686,7 @@ if TRITON_AVAILABLE:
         BLOCK_S: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        KV_QUANT_MODE: tl.constexpr,
     ) -> None:
         seq_idx = tl.program_id(0)
         kv_head_idx = tl.program_id(1)
@@ -454,7 +720,9 @@ if TRITON_AVAILABLE:
                     q_ptrs,
                     mask=g_mask[:, None] & d_mask[None, :],
                     other=0.0,
-                ).to(k_cache_ptr.dtype.element_ty)
+                )
+                if KV_QUANT_MODE == 0:
+                    q_mat = q_mat.to(k_cache_ptr.dtype.element_ty)
 
                 for blk_idx in range(start_blk, end_blk):
                     phys_block = tl.load(
@@ -479,18 +747,48 @@ if TRITON_AVAILABLE:
                         + d_offs[None, :]
                     )
 
-                    k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
-                    v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+                    if KV_QUANT_MODE == 2:
+                        k_blk = tl.load(k_ptrs, mask=kv_mask, other=0)
+                        v_blk = tl.load(v_ptrs, mask=kv_mask, other=0)
+                    else:
+                        k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                        v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
 
-                    scores = (
-                        tl.dot(
+                    if KV_QUANT_MODE == 0:
+                        scores = (
+                            tl.dot(
+                                q_mat,
+                                tl.trans(k_blk),
+                                out_dtype=tl.float32,
+                                input_precision="ieee",
+                            )
+                            * scale
+                        )
+                    else:
+                        k_s = tl.load(
+                            k_scales_ptr
+                            + phys_block * sks_b
+                            + kv_head_idx * sks_h
+                            + s_offs * sks_s,
+                            mask=tok_mask,
+                            other=0.0,
+                        )
+                        v_s = tl.load(
+                            v_scales_ptr
+                            + phys_block * svs_b
+                            + kv_head_idx * svs_h
+                            + s_offs * svs_s,
+                            mask=tok_mask,
+                            other=0.0,
+                        )
+                        k_deq = k_blk.to(tl.float32).to(q_mat.dtype)
+                        scores = tl.dot(
                             q_mat,
-                            tl.trans(k_blk),
+                            tl.trans(k_deq),
                             out_dtype=tl.float32,
                             input_precision="ieee",
-                        )
-                        * scale
-                    )
+                        ) * (scale * k_s[None, :])
+
                     scores = tl.where(tok_mask[None, :], scores, -float("inf"))
 
                     m_blk = tl.max(scores, axis=1)
@@ -499,9 +797,21 @@ if TRITON_AVAILABLE:
                     alpha = tl.where(m_new > -float("inf"), tl.exp(m_i - m_safe), 0.0)
                     p = tl.where(tok_mask[None, :], tl.exp(scores - m_safe[:, None]), 0.0)
                     l_i = l_i * alpha + tl.sum(p, axis=1)
-                    acc = acc * alpha[:, None] + tl.dot(
-                        p.to(v_blk.dtype), v_blk, out_dtype=tl.float32, input_precision="ieee"
-                    )
+                    if KV_QUANT_MODE == 0:
+                        acc = acc * alpha[:, None] + tl.dot(
+                            p.to(v_blk.dtype),
+                            v_blk,
+                            out_dtype=tl.float32,
+                            input_precision="ieee",
+                        )
+                    else:
+                        v_deq = (v_blk.to(tl.float32) * v_s[:, None]).to(q_mat.dtype)
+                        acc = acc * alpha[:, None] + tl.dot(
+                            p.to(q_mat.dtype),
+                            v_deq,
+                            out_dtype=tl.float32,
+                            input_precision="ieee",
+                        )
                     m_i = m_new
 
         ma_ptrs = (
@@ -600,6 +910,8 @@ if TRITON_AVAILABLE:
         q_ptr,
         k_cache_ptr,
         v_cache_ptr,
+        k_scales_ptr,
+        v_scales_ptr,
         q_starts_ptr,
         kv_lens_ptr,
         start_pos_ptr,
@@ -614,6 +926,12 @@ if TRITON_AVAILABLE:
         svc_b,
         svc_h,
         svc_s,
+        sks_b,
+        sks_h,
+        sks_s,
+        svs_b,
+        svs_h,
+        svs_s,
         sqs_i,
         skvl_i,
         ssp_i,
@@ -627,6 +945,7 @@ if TRITON_AVAILABLE:
         BLOCK_S: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        KV_QUANT_MODE: tl.constexpr,
     ) -> None:
         q_tile = tl.program_id(0)
         seq_idx = tl.program_id(1)
@@ -653,7 +972,9 @@ if TRITON_AVAILABLE:
             q_ptrs,
             mask=q_mask[:, None] & d_mask[None, :],
             other=0.0,
-        ).to(k_cache_ptr.dtype.element_ty)
+        )
+        if KV_QUANT_MODE == 0:
+            q_blk = q_blk.to(k_cache_ptr.dtype.element_ty)
 
         m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -686,13 +1007,42 @@ if TRITON_AVAILABLE:
                     + d_offs[None, :]
                 )
 
-                k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
-                v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+                if KV_QUANT_MODE == 2:
+                    k_blk = tl.load(k_ptrs, mask=kv_mask, other=0)
+                    v_blk = tl.load(v_ptrs, mask=kv_mask, other=0)
+                else:
+                    k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                    v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
 
-                scores = (
-                    tl.dot(q_blk, tl.trans(k_blk), out_dtype=tl.float32, input_precision="ieee")
-                    * scale
-                )
+                if KV_QUANT_MODE == 0:
+                    scores = (
+                        tl.dot(
+                            q_blk,
+                            tl.trans(k_blk),
+                            out_dtype=tl.float32,
+                            input_precision="ieee",
+                        )
+                        * scale
+                    )
+                else:
+                    k_s = tl.load(
+                        k_scales_ptr + phys_block * sks_b + kv_head_idx * sks_h + s_offs * sks_s,
+                        mask=kv_tok_mask,
+                        other=0.0,
+                    )
+                    v_s = tl.load(
+                        v_scales_ptr + phys_block * svs_b + kv_head_idx * svs_h + s_offs * svs_s,
+                        mask=kv_tok_mask,
+                        other=0.0,
+                    )
+                    k_deq = k_blk.to(tl.float32).to(q_blk.dtype)
+                    scores = tl.dot(
+                        q_blk,
+                        tl.trans(k_deq),
+                        out_dtype=tl.float32,
+                        input_precision="ieee",
+                    ) * (scale * k_s[None, :])
+
                 causal_mask = (
                     kv_tok_mask[None, :]
                     & (k_abs_pos[None, :] <= q_abs_pos[:, None])
@@ -706,9 +1056,21 @@ if TRITON_AVAILABLE:
                 alpha = tl.where(m_new > -float("inf"), tl.exp(m_i - m_safe), 0.0)
                 p = tl.where(causal_mask, tl.exp(scores - m_safe[:, None]), 0.0)
                 l_i = l_i * alpha + tl.sum(p, axis=1)
-                acc = acc * alpha[:, None] + tl.dot(
-                    p.to(v_blk.dtype), v_blk, out_dtype=tl.float32, input_precision="ieee"
-                )
+                if KV_QUANT_MODE == 0:
+                    acc = acc * alpha[:, None] + tl.dot(
+                        p.to(v_blk.dtype),
+                        v_blk,
+                        out_dtype=tl.float32,
+                        input_precision="ieee",
+                    )
+                else:
+                    v_deq = (v_blk.to(tl.float32) * v_s[:, None]).to(q_blk.dtype)
+                    acc = acc * alpha[:, None] + tl.dot(
+                        p.to(q_blk.dtype),
+                        v_deq,
+                        out_dtype=tl.float32,
+                        input_precision="ieee",
+                    )
                 m_i = m_new
 
         l_safe = tl.where(l_i > 0.0, l_i, 1.0)
@@ -729,10 +1091,30 @@ def fused_rope_and_kv_write(
     v_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     use_triton: bool = True,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply NeoX RoPE to (q, k) and write rotated k + v into PagedKVCache."""
     if not (use_triton and TRITON_AVAILABLE and q.is_cuda):
-        return fused_rope_and_kv_write_ref(q, k, v, cos, sin, k_cache, v_cache, slot_mapping)
+        return fused_rope_and_kv_write_ref(
+            q,
+            k,
+            v,
+            cos,
+            sin,
+            k_cache,
+            v_cache,
+            slot_mapping,
+            k_scales=k_scales,
+            v_scales=v_scales,
+        )
+
+    kv_mode = _kv_quant_mode(k_cache.dtype)
+    if v_cache.dtype != k_cache.dtype:
+        raise ValueError(f"k_cache.dtype ({k_cache.dtype}) != v_cache.dtype ({v_cache.dtype})")
+    _validate_kv_scales(kv_mode, k_cache, v_cache, k_scales, v_scales)
+    if kv_mode == 1:
+        check_fp8_triton_support(q.device)
 
     if q.shape[0] == 0:
         return q.clone()
@@ -754,6 +1136,9 @@ def fused_rope_and_kv_write(
     half_d = head_dim // 2
     block_half_d = max(16, triton.next_power_of_2(half_d))
 
+    ks_buf = k_scales if k_scales is not None else k_cache
+    vs_buf = v_scales if v_scales is not None else v_cache
+
     q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     grid = (total_tokens, num_q_heads)
     _fused_rope_kv_write_kernel[grid](
@@ -765,6 +1150,8 @@ def fused_rope_and_kv_write(
         q_out,
         k_cache,
         v_cache,
+        ks_buf,
+        vs_buf,
         slot_mapping,
         q.stride(0),
         q.stride(1),
@@ -782,11 +1169,18 @@ def fused_rope_and_kv_write(
         v_cache.stride(0),
         v_cache.stride(1),
         v_cache.stride(2),
+        ks_buf.stride(0),
+        ks_buf.stride(1),
+        ks_buf.stride(2),
+        vs_buf.stride(0),
+        vs_buf.stride(1),
+        vs_buf.stride(2),
         slot_mapping.stride(0),
         NUM_KV_HEADS=num_kv_heads,
         BLOCK_SIZE=block_size,
         HALF_D=half_d,
         BLOCK_HALF_D=block_half_d,
+        KV_QUANT_MODE=kv_mode,
     )
     return q_out
 
@@ -799,10 +1193,28 @@ def paged_decode_attention(
     context_lens: torch.Tensor,
     scale: float,
     use_triton: bool = True,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute GQA head-grouped Split-K FlashDecoding attention over paged KV blocks."""
     if not (use_triton and TRITON_AVAILABLE and q.is_cuda):
-        return paged_decode_attention_ref(q, k_cache, v_cache, block_tables, context_lens, scale)
+        return paged_decode_attention_ref(
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            context_lens,
+            scale,
+            k_scales=k_scales,
+            v_scales=v_scales,
+        )
+
+    kv_mode = _kv_quant_mode(k_cache.dtype)
+    if v_cache.dtype != k_cache.dtype:
+        raise ValueError(f"k_cache.dtype ({k_cache.dtype}) != v_cache.dtype ({v_cache.dtype})")
+    _validate_kv_scales(kv_mode, k_cache, v_cache, k_scales, v_scales)
+    if kv_mode == 1:
+        check_fp8_triton_support(q.device)
 
     bsz, num_q_heads, head_dim = q.shape
     if bsz == 0:
@@ -818,6 +1230,9 @@ def paged_decode_attention(
     block_s = max(16, triton.next_power_of_2(block_size))
     block_d = max(16, triton.next_power_of_2(head_dim))
 
+    ks_buf = k_scales if k_scales is not None else k_cache
+    vs_buf = v_scales if v_scales is not None else v_cache
+
     # Static split count keyed only on (bsz, num_kv_heads) so CUDA Graph capture stays valid
     num_splits = min(16, max(1, 64 // max(bsz * num_kv_heads, 1)))
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
@@ -828,6 +1243,8 @@ def paged_decode_attention(
             q,
             k_cache,
             v_cache,
+            ks_buf,
+            vs_buf,
             block_tables,
             context_lens,
             out,
@@ -840,6 +1257,12 @@ def paged_decode_attention(
             v_cache.stride(0),
             v_cache.stride(1),
             v_cache.stride(2),
+            ks_buf.stride(0),
+            ks_buf.stride(1),
+            ks_buf.stride(2),
+            vs_buf.stride(0),
+            vs_buf.stride(1),
+            vs_buf.stride(2),
             block_tables.stride(0),
             block_tables.stride(1),
             context_lens.stride(0),
@@ -851,6 +1274,7 @@ def paged_decode_attention(
             BLOCK_S=block_s,
             HEAD_DIM=head_dim,
             BLOCK_D=block_d,
+            KV_QUANT_MODE=kv_mode,
         )
         return out
 
@@ -865,6 +1289,8 @@ def paged_decode_attention(
         q,
         k_cache,
         v_cache,
+        ks_buf,
+        vs_buf,
         block_tables,
         context_lens,
         mid_acc,
@@ -879,6 +1305,12 @@ def paged_decode_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         v_cache.stride(2),
+        ks_buf.stride(0),
+        ks_buf.stride(1),
+        ks_buf.stride(2),
+        vs_buf.stride(0),
+        vs_buf.stride(1),
+        vs_buf.stride(2),
         block_tables.stride(0),
         block_tables.stride(1),
         context_lens.stride(0),
@@ -898,6 +1330,7 @@ def paged_decode_attention(
         BLOCK_S=block_s,
         HEAD_DIM=head_dim,
         BLOCK_D=block_d,
+        KV_QUANT_MODE=kv_mode,
     )
 
     block_splits = triton.next_power_of_2(num_splits)
@@ -937,6 +1370,8 @@ def paged_prefill_attention(
     max_q_len: int,
     scale: float,
     use_triton: bool = True,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute batched ragged causal prefill attention directly over PagedKVCache blocks."""
     if not (use_triton and TRITON_AVAILABLE and q.is_cuda):
@@ -950,7 +1385,16 @@ def paged_prefill_attention(
             block_tables,
             max_q_len,
             scale,
+            k_scales=k_scales,
+            v_scales=v_scales,
         )
+
+    kv_mode = _kv_quant_mode(k_cache.dtype)
+    if v_cache.dtype != k_cache.dtype:
+        raise ValueError(f"k_cache.dtype ({k_cache.dtype}) != v_cache.dtype ({v_cache.dtype})")
+    _validate_kv_scales(kv_mode, k_cache, v_cache, k_scales, v_scales)
+    if kv_mode == 1:
+        check_fp8_triton_support(q.device)
 
     num_seqs = int(kv_lens.numel())
     if q.shape[0] == 0 or num_seqs == 0 or max_q_len <= 0:
@@ -968,12 +1412,17 @@ def paged_prefill_attention(
     block_s = max(16, triton.next_power_of_2(block_size))
     block_d = max(16, triton.next_power_of_2(head_dim))
 
+    ks_buf = k_scales if k_scales is not None else k_cache
+    vs_buf = v_scales if v_scales is not None else v_cache
+
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     grid = (triton.cdiv(max_q_len, block_m), num_seqs, num_q_heads)
     _paged_prefill_attn_kernel[grid](
         q,
         k_cache,
         v_cache,
+        ks_buf,
+        vs_buf,
         q_starts,
         kv_lens,
         start_positions,
@@ -988,6 +1437,12 @@ def paged_prefill_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         v_cache.stride(2),
+        ks_buf.stride(0),
+        ks_buf.stride(1),
+        ks_buf.stride(2),
+        vs_buf.stride(0),
+        vs_buf.stride(1),
+        vs_buf.stride(2),
         q_starts.stride(0),
         kv_lens.stride(0),
         start_positions.stride(0),
@@ -1001,5 +1456,6 @@ def paged_prefill_attention(
         BLOCK_S=block_s,
         HEAD_DIM=head_dim,
         BLOCK_D=block_d,
+        KV_QUANT_MODE=kv_mode,
     )
     return out

@@ -1,0 +1,370 @@
+{
+  "kernels": {
+    "skipped": false,
+    "device": "NVIDIA L4",
+    "compute_capability": "sm_89",
+    "supports_fp8_triton": true,
+    "fp8_guard_verified": false,
+    "num_checks": 130,
+    "all_passed": true,
+    "max_diff_f32": 6.9141387939453125e-06,
+    "max_diff_bf16": 0.03125,
+    "max_kv_ulp_diff": 1,
+    "linear_bench": {
+      "qkv_proj_m1": {
+        "w4a16_ms": 0.026623999699950218,
+        "bf16_ms": 0.06656000018119812,
+        "speedup": 2.500000034980566
+      },
+      "qkv_proj_m4": {
+        "w4a16_ms": 0.028672000393271446,
+        "bf16_ms": 0.0655359998345375,
+        "speedup": 2.2857142485920536
+      },
+      "qkv_proj_m16": {
+        "w4a16_ms": 0.03174399957060814,
+        "bf16_ms": 0.06656000018119812,
+        "speedup": 2.0967742276189485
+      },
+      "qkv_proj_m64": {
+        "w4a16_ms": 0.050175998359918594,
+        "bf16_ms": 0.06963200122117996,
+        "speedup": 1.3877551717397045
+      },
+      "o_proj_m1": {
+        "w4a16_ms": 0.02457600086927414,
+        "bf16_ms": 0.05632000043988228,
+        "speedup": 2.2916666035073145
+      },
+      "o_proj_m4": {
+        "w4a16_ms": 0.02457600086927414,
+        "bf16_ms": 0.05427199974656105,
+        "speedup": 2.2083332449102406
+      },
+      "o_proj_m16": {
+        "w4a16_ms": 0.025599999353289604,
+        "bf16_ms": 0.055296000093221664,
+        "speedup": 2.1600000582076624
+      },
+      "o_proj_m64": {
+        "w4a16_ms": 0.04403200000524521,
+        "bf16_ms": 0.05734400078654289,
+        "speedup": 1.302325599103196
+      },
+      "gate_up_proj_m1": {
+        "w4a16_ms": 0.13926400244235992,
+        "bf16_ms": 0.4188160002231598,
+        "speedup": 3.0073528900370636
+      },
+      "gate_up_proj_m4": {
+        "w4a16_ms": 0.1525759994983673,
+        "bf16_ms": 0.5017600059509277,
+        "speedup": 3.288590653841969
+      },
+      "gate_up_proj_m16": {
+        "w4a16_ms": 0.15360000729560852,
+        "bf16_ms": 0.5038080215454102,
+        "speedup": 3.279999984477958
+      },
+      "gate_up_proj_m64": {
+        "w4a16_ms": 0.15350399911403656,
+        "bf16_ms": 0.5447679758071899,
+        "speedup": 3.548884582495387
+      },
+      "down_proj_m1": {
+        "w4a16_ms": 0.08191999793052673,
+        "bf16_ms": 0.2385919988155365,
+        "speedup": 2.912500059117157
+      },
+      "down_proj_m4": {
+        "w4a16_ms": 0.07475200295448303,
+        "bf16_ms": 0.25804799795150757,
+        "speedup": 3.4520546306783864
+      },
+      "down_proj_m16": {
+        "w4a16_ms": 0.07782399654388428,
+        "bf16_ms": 0.26009601354599,
+        "speedup": 3.342105585638025
+      },
+      "down_proj_m64": {
+        "w4a16_ms": 0.10239999741315842,
+        "bf16_ms": 0.2672640085220337,
+        "speedup": 2.610000149157135
+      }
+    },
+    "kv_bench": {
+      "decode_b1_ctx2048": {
+        "auto_ms": 0.02864000014960766,
+        "int8_ms": 0.0225600004196167,
+        "fp8_ms": 0.023552000522613525
+      },
+      "decode_b16_ctx2048": {
+        "auto_ms": 0.19148799777030945,
+        "int8_ms": 0.13619199395179749,
+        "fp8_ms": 0.13619199395179749
+      }
+    }
+  },
+  "model": {
+    "model_id": "Qwen/Qwen2.5-3B-Instruct",
+    "device": "NVIDIA L4",
+    "prompt_len": 64,
+    "decode_tokens": 128,
+    "long_bsz": 16,
+    "long_prompt_len": 1024,
+    "results": {
+      "bf16": {
+        "quantize": null,
+        "kv_cache_dtype": "auto",
+        "weight_gb": 6.171877376,
+        "kv_gb": 1.453326336,
+        "benchmarks": {
+          "b1": {
+            "e2e_s": 3.2562295150000864,
+            "prefill_time_s": 0.03012548699996387,
+            "decode_time_s": 3.2137956860005943,
+            "e2e_tok_s": 39.30926840702032,
+            "decode_tok_s": 39.517135626641235,
+            "tpot_ms": 25.305477842524365,
+            "speedup_vs_bf16": 1.0
+          },
+          "b4": {
+            "e2e_s": 3.3420071870000356,
+            "prefill_time_s": 0.03622283400000015,
+            "decode_time_s": 3.291252907999933,
+            "e2e_tok_s": 153.20134618250137,
+            "decode_tok_s": 154.34851535268598,
+            "tpot_ms": 25.91537722834593,
+            "speedup_vs_bf16": 1.0
+          },
+          "b8": {
+            "e2e_s": 3.401224815999967,
+            "prefill_time_s": 0.05809709599998314,
+            "decode_time_s": 3.3268619609995085,
+            "e2e_tok_s": 301.06801384693,
+            "decode_tok_s": 305.39289333626493,
+            "tpot_ms": 26.195763472437076,
+            "speedup_vs_bf16": 1.0
+          },
+          "b16": {
+            "e2e_s": 3.532068658999947,
+            "prefill_time_s": 0.1225877379999929,
+            "decode_time_s": 3.3879608570001665,
+            "e2e_tok_s": 579.830178210596,
+            "decode_tok_s": 599.7708018974023,
+            "tpot_ms": 26.676857141733596,
+            "speedup_vs_bf16": 1.0
+          },
+          "b32": {
+            "e2e_s": 3.934726112000021,
+            "prefill_time_s": 0.2237444450000794,
+            "decode_time_s": 3.680481115999555,
+            "e2e_tok_s": 1040.9873224741439,
+            "decode_tok_s": 1104.203464686515,
+            "tpot_ms": 28.980166267713035,
+            "speedup_vs_bf16": 1.0
+          },
+          "long_b16_p1024": {
+            "e2e_s": 5.652307052999959,
+            "prefill_time_s": 1.958465709999814,
+            "decode_time_s": 3.6635733630007508,
+            "e2e_tok_s": 362.329926664728,
+            "decode_tok_s": 554.6497363807762,
+            "tpot_ms": 28.84703435433662,
+            "speedup_vs_bf16": 1.0
+          }
+        },
+        "sanity_text": " In LLM single-request decode, memory bandwidth is the limiting factor because the decoder fetches data in small chunks from memory, and the time to transfer these chunks limits the overall decoding speed. The sequential nature of memory access further exacerbates this bottleneck, as each memory read must complete before the next can begin.Human"
+      },
+      "w4a16_bf16kv": {
+        "quantize": "w4a16",
+        "kv_cache_dtype": "auto",
+        "weight_gb": 2.053431296,
+        "kv_gb": 1.453326336,
+        "benchmarks": {
+          "b1": {
+            "e2e_s": 1.5203909609999755,
+            "prefill_time_s": 0.04038362300002518,
+            "decode_time_s": 1.4721059000002015,
+            "e2e_tok_s": 84.18887199632731,
+            "decode_tok_s": 86.27096732645568,
+            "tpot_ms": 11.591385039371664,
+            "speedup_vs_bf16": 2.1417053892891036
+          },
+          "b4": {
+            "e2e_s": 1.4696639510000296,
+            "prefill_time_s": 0.046963999000013246,
+            "decode_time_s": 1.413763457000755,
+            "e2e_tok_s": 348.3789608172744,
+            "decode_tok_s": 359.3246080059974,
+            "tpot_ms": 11.131995724415393,
+            "speedup_vs_bf16": 2.273994122755732
+          },
+          "b8": {
+            "e2e_s": 1.5562081350000199,
+            "prefill_time_s": 0.08744162599998617,
+            "decode_time_s": 1.4567029870001988,
+            "e2e_tok_s": 658.0096691243597,
+            "decode_tok_s": 697.4654470176228,
+            "tpot_ms": 11.470102259844085,
+            "speedup_vs_bf16": 2.1855847810485347
+          },
+          "b16": {
+            "e2e_s": 1.720524231000013,
+            "prefill_time_s": 0.17001662799998485,
+            "decode_time_s": 1.534678307000604,
+            "e2e_tok_s": 1190.3348776492671,
+            "decode_tok_s": 1324.0559866721308,
+            "tpot_ms": 12.084081157485072,
+            "speedup_vs_bf16": 2.0529025952439026
+          },
+          "b32": {
+            "e2e_s": 2.1667767010000034,
+            "prefill_time_s": 0.3471419610000339,
+            "decode_time_s": 1.7928119919999972,
+            "e2e_tok_s": 1890.3655361023718,
+            "decode_tok_s": 2266.829995635151,
+            "tpot_ms": 14.116629858267695,
+            "speedup_vs_bf16": 1.815935213898174
+          },
+          "long_b16_p1024": {
+            "e2e_s": 4.787871014000075,
+            "prefill_time_s": 2.960823271999743,
+            "decode_time_s": 1.8010674300002165,
+            "e2e_tok_s": 427.7475299588277,
+            "decode_tok_s": 1128.2198357225059,
+            "tpot_ms": 14.181633307088319,
+            "speedup_vs_bf16": 1.180547060785934
+          }
+        },
+        "sanity_text": " L Single-request decode is memory-bandwidth bound because it requires multiple memory accesses per instruction, and the L L single-request decode is memory-bandwidth bound in two concise sentences: It is memory-bandwidth bound because each instruction requires multiple memory accesses, leading to high dependency on system memory performance.Human: In a "
+      },
+      "w4a16_int8kv": {
+        "quantize": "w4a16",
+        "kv_cache_dtype": "int8",
+        "weight_gb": 2.053431296,
+        "kv_gb": 0.749371392,
+        "benchmarks": {
+          "b1": {
+            "e2e_s": 1.5262320579998914,
+            "prefill_time_s": 0.038091451000013876,
+            "decode_time_s": 1.4812266400003864,
+            "e2e_tok_s": 83.8666697695647,
+            "decode_tok_s": 85.73974878008329,
+            "tpot_ms": 11.663201889766823,
+            "speedup_vs_bf16": 2.1335087924095473
+          },
+          "b4": {
+            "e2e_s": 1.4808738230000245,
+            "prefill_time_s": 0.04850433100000373,
+            "decode_time_s": 1.4233603819999416,
+            "e2e_tok_s": 345.7418127378105,
+            "decode_tok_s": 356.9018826322938,
+            "tpot_ms": 11.207562062991666,
+            "speedup_vs_bf16": 2.2567805137034824
+          },
+          "b8": {
+            "e2e_s": 1.5617612970000891,
+            "prefill_time_s": 0.08801195199998801,
+            "decode_time_s": 1.4626958610001566,
+            "e2e_tok_s": 655.6699810444474,
+            "decode_tok_s": 694.6078313951633,
+            "tpot_ms": 11.51729024409572,
+            "speedup_vs_bf16": 2.1778134869478536
+          },
+          "b16": {
+            "e2e_s": 1.7191204319999542,
+            "prefill_time_s": 0.1721755349999512,
+            "decode_time_s": 1.531817736000562,
+            "e2e_tok_s": 1191.3068810527955,
+            "decode_tok_s": 1326.52857598148,
+            "tpot_ms": 12.061556976382379,
+            "speedup_vs_bf16": 2.0545789540124786
+          },
+          "b32": {
+            "e2e_s": 2.1619068310000102,
+            "prefill_time_s": 0.34998103999998875,
+            "decode_time_s": 1.7876870589989267,
+            "e2e_tok_s": 1894.6237373723256,
+            "decode_tok_s": 2273.3285333931817,
+            "tpot_ms": 14.076276055109659,
+            "speedup_vs_bf16": 1.8200257548471581
+          },
+          "long_b16_p1024": {
+            "e2e_s": 4.799132316000055,
+            "prefill_time_s": 3.0104593700001487,
+            "decode_time_s": 1.7611042659998475,
+            "e2e_tok_s": 426.74380807798855,
+            "decode_tok_s": 1153.821519389912,
+            "tpot_ms": 13.866962724408248,
+            "speedup_vs_bf16": 1.1777768731558962
+          }
+        },
+        "sanity_text": " LMLP single-request decode is memory-bandwidth bound because it requires fetching a large amount of data from memory with each request, and the system's memory bandwidth constrains the rate at meanwhile, the single-request decode mechanism limits the number of requests that can be processed in parallel, exacerbating the memory bandwidth bottleneck."
+      },
+      "w4a16_fp8kv": {
+        "quantize": "w4a16",
+        "kv_cache_dtype": "fp8",
+        "weight_gb": 2.053431296,
+        "kv_gb": 0.749371392,
+        "benchmarks": {
+          "b1": {
+            "e2e_s": 1.5304389299999457,
+            "prefill_time_s": 0.03935948499997721,
+            "decode_time_s": 1.483233556000073,
+            "e2e_tok_s": 83.63613698718743,
+            "decode_tok_s": 85.62373706167268,
+            "tpot_ms": 11.67900437795333,
+            "speedup_vs_bf16": 2.1276442013927355
+          },
+          "b4": {
+            "e2e_s": 1.4795156010000028,
+            "prefill_time_s": 0.048052234000010685,
+            "decode_time_s": 1.421517071999915,
+            "e2e_tok_s": 346.059209956245,
+            "decode_tok_s": 357.36468453755606,
+            "tpot_ms": 11.193047811022954,
+            "speedup_vs_bf16": 2.258852278908838
+          },
+          "b8": {
+            "e2e_s": 1.5602344840000342,
+            "prefill_time_s": 0.08711691700000301,
+            "decode_time_s": 1.462136878000706,
+            "e2e_tok_s": 656.3116060444524,
+            "decode_tok_s": 694.8733838033387,
+            "tpot_ms": 11.512888803155166,
+            "speedup_vs_bf16": 2.179944649909361
+          },
+          "b16": {
+            "e2e_s": 1.7227045629999793,
+            "prefill_time_s": 0.17166315599990867,
+            "decode_time_s": 1.5352697660002832,
+            "e2e_tok_s": 1188.828336550952,
+            "decode_tok_s": 1323.5458972749843,
+            "tpot_ms": 12.088738314962859,
+            "speedup_vs_bf16": 2.050304349835282
+          },
+          "b32": {
+            "e2e_s": 2.160267207000061,
+            "prefill_time_s": 0.3491420919999655,
+            "decode_time_s": 1.787094403000765,
+            "e2e_tok_s": 1896.0617402918733,
+            "decode_tok_s": 2274.0824397278693,
+            "tpot_ms": 14.071609472446967,
+            "speedup_vs_bf16": 1.8214071385475186
+          },
+          "long_b16_p1024": {
+            "e2e_s": 4.802208643000085,
+            "prefill_time_s": 3.0164585789998455,
+            "decode_time_s": 1.7616042929998912,
+            "e2e_tok_s": 426.4704331381471,
+            "decode_tok_s": 1153.494010019494,
+            "tpot_ms": 13.870899944881034,
+            "speedup_vs_bf16": 1.1770223814075664
+          }
+        },
+        "sanity_text": " LLM single-request decode is memory-bandwidth bound because it requires a large number of memory accesses to load data into the L\\nLM single-request decode is memory-bandwidth bound in two concise sentences:\n\n1. LLM single-request decode relies heavily on sequential memory access, which is inherently memory-bound.\n2. The decoding"
+      }
+    }
+  }
+}
