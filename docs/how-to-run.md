@@ -1,6 +1,6 @@
 # How to run minserve
 
-This guide covers local CPU installation, roofline calculation, the HTTP SSE server, and Google Colab L4 benchmark runs.
+This guide covers local CPU installation, roofline calculation, the HTTP SSE server, and Google Colab GPU benchmark runs (L4 and A100-80GB).
 
 ## Install and verify on CPU
 
@@ -79,7 +79,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 	-d '{"model":"Qwen/Qwen2.5-3B-Instruct","messages":[{"role":"user","content":"Explain CUDA Graph buckets."}],"max_tokens":64,"stream":true}'
 ```
 
-## Run benchmarks on a Google Colab L4 GPU
+## Run benchmarks on a Google Colab GPU
 
 An idle Colab GPU keeps burning compute units until you terminate the assignment. Always wrap remote runs in an `EXIT` trap and verify zero active sessions with `colab sessions` when the command returns.
 
@@ -95,7 +95,7 @@ uv run python -m benchmarks.bench_m5_speculative --max-new-tokens 32 --k-values 
 tar -czf /tmp/minserve.tar.gz pyproject.toml README.md src benchmarks
 ```
 
-3. Allocate an L4 session, install the package with `--no-deps` on top of Colab's preinstalled CUDA PyTorch and Triton, run the script, download the output JSON, and stop the session on exit.
+3. Allocate an `L4` (or `A100`) session, install the package with `--no-deps` on top of Colab's preinstalled CUDA PyTorch and Triton, run the script, download the output JSON, and stop the session on exit.
 
 ```bash
 set -euo pipefail
@@ -158,11 +158,11 @@ colab sessions && colab usage
 
 ### Benchmark script inventory
 
-| Script | Local CPU dry-run | L4 command target |
+| Script | Local CPU dry-run | GPU command target |
 | :--- | :--- | :--- |
 | [bench_m1_baseline.py](../benchmarks/bench_m1_baseline.py) | `uv run python -m benchmarks.bench_m1_baseline --help` | `--model Qwen/Qwen2.5-3B-Instruct --max-new-tokens 128 --runs 3` |
 | [bench_m2_serving.py](../benchmarks/bench_m2_serving.py) | `uv run python -m benchmarks.bench_m2_serving --num-requests 16` | `--model Qwen/Qwen2.5-3B-Instruct --num-requests 16` |
 | [bench_m3_paged.py](../benchmarks/bench_m3_paged.py) | `uv run python -m benchmarks.bench_m3_paged --num-requests 8` | `--model Qwen/Qwen2.5-3B-Instruct --num-requests 16 --prefix-len 256` |
 | [bench_m4_cudagraph_vllm.py](../benchmarks/bench_m4_cudagraph_vllm.py) | `uv run python -m benchmarks.bench_m4_cudagraph_vllm --batches 1 2 4 --decode-steps 16` | `--model Qwen/Qwen2.5-3B-Instruct --batches 1 2 4 8 16` |
 | [bench_m5_speculative.py](../benchmarks/bench_m5_speculative.py) | `uv run python -m benchmarks.bench_m5_speculative --max-new-tokens 32 --k-values 2 4` | `--target-model Qwen/Qwen2.5-3B-Instruct --draft-model Qwen/Qwen2.5-0.5B-Instruct` |
-| [bench_vllm_comparison.py](../benchmarks/bench_vllm_comparison.py) | `uv run python -m benchmarks.bench_vllm_comparison --runner make-workload --workload /tmp/w.json --output /tmp/o.json --batches 1 2 4 --prompt-len 16 --decode-tokens 16 --prefix-requests 4 --prefix-len 32 --prefix-output-len 16 --vocab-size 256` | Run `--runner make-workload`, `--runner minserve`, `--runner vllm` (in a Python 3.12 `uv` venv), and `--runner merge` |
+| [bench_vllm_comparison.py](../benchmarks/bench_vllm_comparison.py) | `uv run python -m benchmarks.bench_vllm_comparison --runner make-workload --workload /tmp/w.json --output /tmp/o.json --batches 1 2 4 --prompt-len 16 --decode-tokens 16 --prefix-requests 4 --prefix-len 32 --prefix-output-len 16 --vocab-size 256` | Run `--runner make-workload`, `--runner minserve`, `--runner vllm` (in a Python 3.12 `uv` venv), and `--runner merge`. Pass `--batches 1 4 8 16 32 64` on A100-80GB |

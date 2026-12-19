@@ -1,8 +1,8 @@
 # minserve
 
-`minserve` is a minimal LLM serving engine built from scratch in Python and Triton for Qwen2, Qwen2.5, and Qwen3 checkpoints. It runs full unit and parity tests on CPU and benchmarks real model weights on a Google Colab NVIDIA L4 GPU.
+`minserve` is a minimal LLM serving engine built from scratch in Python and Triton for Qwen2, Qwen2.5, and Qwen3 checkpoints. It runs full unit and parity tests on CPU and benchmarks real model weights on NVIDIA L4 and A100-80GB GPUs.
 
-For procedures to run tests, the HTTP server, and Colab benchmarks, read [the how-to guide](docs/how-to-run.md). For architecture trade-offs, roofline math, and bugs found on L4, read [the design notes](docs/design-notes.md).
+For procedures to run tests, the HTTP server, and Colab benchmarks, read [the how-to guide](docs/how-to-run.md). For architecture trade-offs, roofline math, and bugs found on L4 and A100-80GB, read [the design notes](docs/design-notes.md).
 
 ## Quick start
 
@@ -12,9 +12,9 @@ uv run pytest -v
 uv run python -m benchmarks.roofline_report --model qwen2.5-3b --gpu L4
 ```
 
-## Benchmark summary on NVIDIA L4
+## Benchmark summary
 
-All GPU benchmarks below ran `Qwen/Qwen2.5-3B-Instruct` in `bfloat16` on one Google Colab NVIDIA L4 (`24 GB` VRAM, `300 GB/s` HBM bandwidth, `121 TFLOP/s` dense FP16, `403.3 FLOPs/byte` ridge point).
+All GPU benchmarks below ran `Qwen/Qwen2.5-3B-Instruct` in `bfloat16`. Milestones M1 through M5 ran on one Google Colab NVIDIA L4 (`24 GB` VRAM, `300 GB/s` HBM bandwidth, `121 TFLOP/s` dense FP16, `403.3 FLOPs/byte` ridge point). The `vLLM` comparison ran on both the L4 and one NVIDIA A100-80GB (`NVIDIA A100-SXM4-80GB`, `80 GB` VRAM, `2039 GB/s` HBM2e, `312 TFLOP/s` dense FP16, `153.0 FLOPs/byte` ridge point).
 
 ### Single-request decode progression
 
@@ -47,7 +47,9 @@ Measurements used `64`-token prompts and `64` decode steps at fixed batch size w
 
 ### Comparison against vLLM
 
-To compare end-to-end throughput against a production engine, [bench_vllm_comparison.py](benchmarks/bench_vllm_comparison.py) ran `minserve` and `vLLM 0.35.0` in separate processes on the same L4 using identical deterministic token-ID prompts (`64`-token prompts, `128` output tokens, `temperature=0.0`, `ignore_eos=True`, prefix caching disabled) ([l4_vllm_comparison.json](results/l4_vllm_comparison.json)).
+[bench_vllm_comparison.py](benchmarks/bench_vllm_comparison.py) compares `minserve` and `vLLM 0.35.0` in separate processes on the same GPU. Both engines receive identical deterministic token-ID prompts: `64` input tokens, `128` output tokens, `temperature=0.0`, `ignore_eos=True`, and prefix caching disabled.
+
+On NVIDIA L4 ([l4_vllm_comparison.json](results/l4_vllm_comparison.json)):
 
 | Batch size | `minserve` eager (`tok/s`) | `minserve` graph (`tok/s`) | `vLLM 0.35.0` (`tok/s`) | Share of `vLLM` | `minserve` HBM ceiling (%) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -57,7 +59,22 @@ To compare end-to-end throughput against a production engine, [bench_vllm_compar
 | 16 | 421.8 | 515.3 | 572.4 | 90.0% | 70.4% |
 | 32 | 781.1 | 876.8 | 1019.2 | 86.0% | 63.0% |
 
-On a shared-prefix burst (`32` requests sharing a warm `256`-token prefix with `24` to `48` fresh suffix tokens and `64` output tokens, prefix caching enabled on both engines), `minserve` reached `677.3 tok/s` eager and `730.8 tok/s` with CUDA Graphs (`88.2%` prefix hit rate, `2.802 s`), compared with `1000.6 tok/s` (`2.047 s`) for `vLLM 0.35.0` (`73.0%` of `vLLM`).
+The shared-prefix burst runs `32` requests with prefix caching enabled on both engines. Each request shares a warm `256`-token prefix, appends `24` to `48` fresh suffix tokens, and generates `64` output tokens.
+
+On L4, `minserve` reached `677.3 tok/s` eager (`3.024 s`, `88.2%` prefix hit rate) and `730.8 tok/s` with CUDA Graphs (`2.802 s`, `88.2%` hit rate, `63` replays). `vLLM 0.35.0` reached `1000.6 tok/s` (`2.047 s`), so `minserve` achieved `73.0%` of `vLLM`.
+
+On NVIDIA A100-80GB ([a100_vllm_comparison.json](results/a100_vllm_comparison.json)):
+
+| Batch size | `minserve` eager (`tok/s`) | `minserve` graph (`tok/s`) | `vLLM 0.35.0` (`tok/s`) | Share of `vLLM` | `minserve` HBM ceiling (%) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 29.5 | 119.7 | 166.4 | 71.9% | 37.4% |
+| 4 | 116.3 | 469.7 | 665.3 | 70.6% | 37.5% |
+| 8 | 223.4 | 874.6 | 1313.2 | 66.6% | 35.8% |
+| 16 | 439.7 | 1521.2 | 2487.7 | 61.1% | 32.6% |
+| 32 | 833.2 | 2512.3 | 4614.1 | 54.4% | 29.4% |
+| 64 | 1503.3 | 3675.1 | 7945.4 | 46.3% | 24.3% |
+
+On A100-80GB, `minserve` reached `706.2 tok/s` eager (`2.900 s`, `87.9%` prefix hit rate) and `1609.9 tok/s` with CUDA Graphs (`1.272 s`, `88.2%` hit rate, `63` replays). `vLLM 0.35.0` reached `4224.8 tok/s` (`0.485 s`), so `minserve` achieved `38.1%` of `vLLM`.
 
 ### Shared-prefix serving
 

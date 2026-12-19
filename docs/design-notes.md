@@ -2,7 +2,7 @@
 
 `minserve` separates correctness verification from GPU performance profiling. Every scheduler transition, Radix block invariant, CUDA Graph padding path, and Triton kernel has a pure-PyTorch reference path that runs on CPU.
 
-The local environment installs a 212 MB CPU-only PyTorch wheel and runs `31` unit, parity, and statistical tests against HuggingFace `transformers` on a 2-layer tiny config in 11 seconds. Remote NVIDIA L4 GPU sessions run only for Triton compilation, CUDA Graph capture, and real-weight benchmarks on `Qwen/Qwen2.5-3B-Instruct`.
+The local environment installs a 212 MB CPU-only PyTorch wheel and runs `31` unit, parity, and statistical tests against HuggingFace `transformers` on a 2-layer tiny config in 11 seconds. Remote NVIDIA L4 and A100-80GB GPU sessions run only for Triton compilation, CUDA Graph capture, and real-weight benchmarks on `Qwen/Qwen2.5-3B-Instruct`.
 
 ## What the L4 roofline predicted and what actually happened
 
@@ -65,23 +65,29 @@ On greedy parity, `float32` CPU tests match HuggingFace `Qwen2ForCausalLM` token
 
 ## Where minserve lands against vLLM 0.35.0
 
-To compare against `vLLM` on the same L4 without dependency conflicts, [bench_vllm_comparison.py](../benchmarks/bench_vllm_comparison.py) writes one deterministic token-ID workload file, runs `minserve` and `vLLM 0.35.0` in isolated processes and virtual environments, and merges both JSON outputs.
+To compare against `vLLM` without dependency conflicts, [bench_vllm_comparison.py](../benchmarks/bench_vllm_comparison.py) writes one deterministic token-ID workload file, runs `minserve` and `vLLM 0.35.0` in isolated processes and virtual environments, and merges both JSON outputs. The same harness ran on NVIDIA L4 ([l4_vllm_comparison.json](../results/l4_vllm_comparison.json)) and NVIDIA A100-80GB ([a100_vllm_comparison.json](../results/a100_vllm_comparison.json)).
 
-In [l4_vllm_comparison.json](../results/l4_vllm_comparison.json) (`64`-token prompts, `128` output tokens, greedy decoding with `ignore_eos=True`), `minserve` with CUDA Graphs reaches `94.5%` of `vLLM` at `B=1` (`36.9` compared with `39.1 tok/s`), `93.6%` at `B=4` (`141.3` compared with `151.0 tok/s`), `92.6%` at `B=8` (`274.7` compared with `296.7 tok/s`), `90.0%` at `B=16` (`515.3` compared with `572.4 tok/s`), and `86.0%` at `B=32` (`876.8` compared with `1019.2 tok/s`). On the 32-request shared-prefix burst (`256`-token warm prefix, `24` to `48` fresh suffix tokens, `64` output tokens), `minserve` hits `730.8 tok/s` (`88.2%` prefix hit rate) compared with `1000.6 tok/s` for `vLLM` (`73.0%`).
+On L4, `minserve` with CUDA Graphs reaches `94.5%` of `vLLM` at `B=1` and stays between `86.0%` and `93.6%` through `B=32`. On the 32-request shared-prefix burst, `minserve` reaches `73.0%` of `vLLM` (`730.8` compared with `1000.6 tok/s`, `88.2%` prefix hit rate). Full per-batch tables live in [README.md](../README.md).
 
-The widening gap from `5.5%` at `B=1` to `14.0%` at `B=32` and `27.0%` on the shared-prefix burst points directly to the layers `minserve` leaves unfused:
+On A100-80GB (`2039 GB/s` HBM2e, `6.8x` the L4 bandwidth), the same workload exposes every unfused layer that L4 memory bandwidth hid:
 
-- At `B=1` through `B=16`, decode is dominated by streaming `6.17 GB` of `bfloat16` weights out of L4 HBM, so our CUDA Graph runner and two Triton kernels stay within `6%` to `10%` of `vLLM`.
-- By `B=32`, activation traffic and launch latency across unfused `RMSNorm`, residual addition, `SwiGLU`, and separate QKV projections start to matter, while `vLLM` runs fused native `fused_add_rms_norm`, fused QKV and gate-up projections, and FlashInfer attention.
-- During the 32-request shared-prefix burst, `minserve` exits CUDA Graphs back to eager Python on every chunked-prefill step and only replays graphs during pure decode (`63` replays), while `vLLM` uses piecewise CUDA Graphs and fused variable-length attention across mixed batches.
+- Eager `B=1` throughput stays flat at `29.5 tok/s` on A100-80GB compared with `29.3 tok/s` on L4 (`33.9 ms` per token). Python and CUDA launch overhead (`~31 ms`) hides the entire `6.8x` bandwidth jump.
+- CUDA Graphs deliver a `4.06x` end-to-end speedup at `B=1` on A100-80GB (`29.5` to `119.7 tok/s`, with pure decode at `123.3 tok/s` and `8.11 ms` TPOT). The same harness gains `1.26x` end-to-end on L4 (`29.3` to `36.9 tok/s`). At `B=64` on A100-80GB, `minserve` reaches `3675.1 tok/s` end-to-end (`4889.0 tok/s` pure decode, `13.09 ms` TPOT).
+- Relative throughput against `vLLM 0.35.0` drops from `94.5%` on L4 to `71.9%` on A100-80GB at `B=1`. It narrows further to `54.4%` at `B=32`, `46.3%` at `B=64`, and `38.1%` on the 32-request shared-prefix burst.
 
-On greedy token parity over the first 32 output tokens, `minserve` and `vLLM` matched identically at `B=8` and `B=16` and drifted at `B=1`, `B=4`, and `B=32`. Uniformly random synthetic token IDs produce flat logit distributions where a one-ULP `bfloat16` reduction order difference between separate and fused projections flips argmax ties early.
+Amdahl's Law explains the cross-GPU drop. Streaming `6.17 GB` of `bfloat16` weights plus a `128`-token KV cache takes at least `20.59 ms` on L4 (`48.6 tok/s` ceiling). On A100-80GB, that floor drops to `3.03 ms` (`330.1 tok/s` ceiling). Even `vLLM` reaches only `50.4%` of that ceiling end-to-end at `B=1` (`166.4 tok/s`) because 3B GEMVs under-fill 108 SMs.
+
+The per-token end-to-end gap to `vLLM` at `B=1` is `1.49 ms` on L4 (`27.08 ms` compared with `25.59 ms`, `5.5%` of total time). On A100-80GB, that gap grows to `2.35 ms` (`8.36 ms` compared with `6.01 ms`, `28.1%` of total time), and pure-decode TPOT (`8.11 ms`) still sits `2.10 ms` above `vLLM` end-to-end latency. Unfused `RMSNorm`, residual addition, `SwiGLU`, and separate QKV and gate-up projections dominate once HBM traffic drops to `3 ms`.
+
+Prefill adds a second bottleneck at large batch sizes. At `B=64` on A100-80GB, eager prefill consumes `0.57 s` (`25.4%`) of the `2.23 s` total. On the shared-prefix burst, `63` graph decode replays take about `0.67 s` out of `1.272 s`. Nearly half the burst sits in eager chunked-prefill steps, whereas `vLLM` finishes in `0.485 s` with piecewise CUDA Graphs and fused variable-length attention.
+
+On greedy token parity over the first 32 output tokens, `minserve` matched `vLLM` on `2` of `5` batch sizes on L4 (`B=8` and `B=16`) and on `4` of `6` batch sizes on A100-80GB (`B=4`, `B=16`, `B=32`, and `B=64`). Uniformly random synthetic token IDs produce flat logit distributions where a one-ULP `bfloat16` reduction order difference between separate and fused projections flips argmax ties early.
 
 ## What is missing and what I would build next
 
 These results come from a single-GPU prototype with clear holes left to fill:
 
-- All benchmarks so far target a single NVIDIA L4 (`300 GB/s`). Running [bench_vllm_comparison.py](../benchmarks/bench_vllm_comparison.py) on an `A100` (`1555` to `2039 GB/s`, ridge point `153.0` to `200.6 FLOPs/byte`) will test how much wider the gap to `vLLM` opens when HBM bandwidth increases `5x` to `6.8x` and exposes unfused ops sooner.
+- Missing operator fusion (`fused_add_rms_norm`, fused QKV and gate-up projections, fused `SwiGLU`) and piecewise CUDA Graphs for prefill explain most of the gap to `vLLM`. They hold `B=1` decode to `76.9%` of HBM ceiling on L4 and `37.4%` on A100-80GB.
+- `paged_decode_attention` assigns one thread block per head and sequence without splitting long contexts across SMs.
 - Stochastic speculative decoding needs top-k pre-filtering or a GPU Gumbel sampler so `logits_to_probs` stops sorting `151,936` logits per draft step.
-- Single-request decode sits at `76.9%` of L4 HBM bandwidth because `RMSNorm`, `SwiGLU`, and residual additions still run as separate PyTorch kernels, and `paged_decode_attention` does not split long contexts across SMs.
 - Weight and KV quantization (`W4A16` or FP8 KV) are modeled in `roofline.py` (`3.5x` theoretical decode speedup at `B=1`) but not implemented in the Triton kernels or weight loader.

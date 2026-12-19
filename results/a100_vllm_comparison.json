@@ -1,0 +1,118 @@
+{
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "device": "NVIDIA A100-SXM4-80GB",
+  "gpu_key": "A100-80GB",
+  "dtype": "torch.bfloat16",
+  "vllm_version": "0.35.0",
+  "workload": {
+    "batches": [
+      1,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "prompt_len": 64,
+    "decode_tokens": 128,
+    "prefix_requests": 32,
+    "prefix_len": 256,
+    "prefix_output_len": 64
+  },
+  "batch_comparison": [
+    {
+      "batch_size": 1,
+      "minserve_eager_e2e_tok_s": 29.495265551895738,
+      "minserve_graph_e2e_tok_s": 119.65379024586417,
+      "minserve_graph_decode_tok_s": 123.33344995951228,
+      "minserve_graph_tpot_ms": 8.108100440945083,
+      "minserve_roofline_tok_s": 330.11710828484615,
+      "minserve_hbm_pct": 37.36051445509825,
+      "vllm_e2e_tok_s": 166.41840745683695,
+      "minserve_pct_of_vllm": 71.89937223554921,
+      "exact_parity_vs_vllm_first32": false
+    },
+    {
+      "batch_size": 4,
+      "minserve_eager_e2e_tok_s": 116.2507359210837,
+      "minserve_graph_e2e_tok_s": 469.6810778058677,
+      "minserve_graph_decode_tok_s": 493.5999893397943,
+      "minserve_graph_tpot_ms": 8.103727889763789,
+      "minserve_roofline_tok_s": 1317.4490493670166,
+      "minserve_hbm_pct": 37.466343732757636,
+      "vllm_e2e_tok_s": 665.2874331280073,
+      "minserve_pct_of_vllm": 70.59821881762448,
+      "exact_parity_vs_vllm_first32": true
+    },
+    {
+      "batch_size": 8,
+      "minserve_eager_e2e_tok_s": 223.43792464695335,
+      "minserve_graph_e2e_tok_s": 874.5695928308465,
+      "minserve_graph_decode_tok_s": 939.9609056567203,
+      "minserve_graph_tpot_ms": 8.510992267716345,
+      "minserve_roofline_tok_s": 2626.889237095504,
+      "minserve_hbm_pct": 35.782281657829444,
+      "vllm_e2e_tok_s": 1313.1791369921582,
+      "minserve_pct_of_vllm": 66.59941269201485,
+      "exact_parity_vs_vllm_first32": false
+    },
+    {
+      "batch_size": 16,
+      "minserve_eager_e2e_tok_s": 439.6724673350873,
+      "minserve_graph_e2e_tok_s": 1521.1571407311403,
+      "minserve_graph_decode_tok_s": 1702.0881599510942,
+      "minserve_graph_tpot_ms": 9.400218141732285,
+      "minserve_roofline_tok_s": 5222.03338101988,
+      "minserve_hbm_pct": 32.594356178142064,
+      "vllm_e2e_tok_s": 2487.6584658028664,
+      "minserve_pct_of_vllm": 61.148150425070604,
+      "exact_parity_vs_vllm_first32": true
+    },
+    {
+      "batch_size": 32,
+      "minserve_eager_e2e_tok_s": 833.2159455271866,
+      "minserve_graph_e2e_tok_s": 2512.3218114364754,
+      "minserve_graph_decode_tok_s": 3030.075453814563,
+      "minserve_graph_tpot_ms": 10.560793118110372,
+      "minserve_roofline_tok_s": 10319.360679419824,
+      "minserve_hbm_pct": 29.36301528695981,
+      "vllm_e2e_tok_s": 4614.147117903536,
+      "minserve_pct_of_vllm": 54.44823815192878,
+      "exact_parity_vs_vllm_first32": true
+    },
+    {
+      "batch_size": 64,
+      "minserve_eager_e2e_tok_s": 1503.2778842141295,
+      "minserve_graph_e2e_tok_s": 3675.1018840012416,
+      "minserve_graph_decode_tok_s": 4889.016221990468,
+      "minserve_graph_tpot_ms": 13.090568141732131,
+      "minserve_roofline_tok_s": 20157.348718850717,
+      "minserve_hbm_pct": 24.254262255325102,
+      "vllm_e2e_tok_s": 7945.376961077708,
+      "minserve_pct_of_vllm": 46.254594363547376,
+      "exact_parity_vs_vllm_first32": true
+    }
+  ],
+  "prefix_batch_comparison": {
+    "minserve_eager": {
+      "wall_time_s": 2.8998637480000298,
+      "output_tok_s": 706.2400781458988,
+      "total_tok_s": 3918.804808618161,
+      "prefix_hit_pct": 87.93473593817089,
+      "cudagraph_replays": 0
+    },
+    "minserve_graph": {
+      "wall_time_s": 1.2720930109999813,
+      "output_tok_s": 1609.945170903883,
+      "total_tok_s": 8933.309044019397,
+      "prefix_hit_pct": 88.24733383604439,
+      "cudagraph_replays": 63
+    },
+    "vllm": {
+      "wall_time_s": 0.4847609129999455,
+      "output_tok_s": 4224.763063766715,
+      "total_tok_s": 23442.484109689918
+    },
+    "minserve_pct_of_vllm": 38.10734818980565
+  }
+}
