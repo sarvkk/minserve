@@ -2,7 +2,7 @@
 
 `minserve` separates correctness verification from GPU performance profiling. Every scheduler transition, Radix block invariant, CUDA Graph padding path, and Triton kernel has a pure-PyTorch reference path that runs on CPU.
 
-The local environment installs a 212 MB CPU-only PyTorch wheel and runs `31` unit, parity, and statistical tests against HuggingFace `transformers` on a 2-layer tiny config in 11 seconds. Remote NVIDIA L4 and A100-80GB GPU sessions run only for Triton compilation, CUDA Graph capture, and real-weight benchmarks on `Qwen/Qwen2.5-3B-Instruct`.
+The local environment installs a 212 MB CPU-only PyTorch wheel and runs `50` unit, parity, and statistical tests against HuggingFace `transformers` on a 2-layer tiny config. Remote NVIDIA L4 and A100-80GB GPU sessions run only for Triton compilation, CUDA Graph capture, and real-weight benchmarks on `Qwen/Qwen2.5-3B-Instruct`.
 
 ## What the L4 roofline predicted and what actually happened
 
@@ -83,11 +83,21 @@ Prefill adds a second bottleneck at large batch sizes. At `B=64` on A100-80GB, e
 
 On greedy token parity over the first 32 output tokens, `minserve` matched `vLLM` on `2` of `5` batch sizes on L4 (`B=8` and `B=16`) and on `4` of `6` batch sizes on A100-80GB (`B=4`, `B=16`, `B=32`, and `B=64`). Uniformly random synthetic token IDs produce flat logit distributions where a one-ULP `bfloat16` reduction order difference between separate and fused projections flips argmax ties early.
 
+## Closing the gap with M6 fusion, batched sampling, and ragged Triton prefill
+
+Four concrete bottlenecks caused the gap to `vLLM 0.35.0`. M6 fixes each one while keeping CPU reference parity:
+
+- [fused_ops.py](../src/minserve/kernels/fused_ops.py) adds Triton `rms_norm`, pure `fused_add_rms_norm`, and `fused_silu_mul`. [model.py](../src/minserve/model.py) packs `qkv_proj` and `gate_up_proj` at load time, precomputes static `cos_cache` and `sin_cache` tables, and chains residual additions across layers.
+- [paged_ops.py](../src/minserve/kernels/paged_ops.py) groups all `NUM_KV_GROUPS` query heads per KV head in `paged_decode_attention` to stop redundant KV reads. It uses a static Split-K count keyed only on `(bsz, num_kv_heads)` so CUDA Graph capture stays valid across dynamic context lengths.
+- Batched `paged_prefill_attention` replaces the per-sequence gather and SDPA loop. On L4 in `bfloat16` ([l4_m6_kernels.json](../results/l4_m6_kernels.json)), prefill attention runs `95.58x` faster than the PyTorch reference at `B=64`, `q_len=64` (`0.150 ms`) and `51.58x` faster on `Prefix32` (`0.246 ms`).
+- [sampler.py](../src/minserve/sampler.py) replaces serial per-row `.item()` calls with `sample_batch` (one GPU kernel and one bulk `.tolist()` transfer) and skips full-vocab sorting when `top_k` is set. [cudagraph.py](../src/minserve/cudagraph.py) stages decode metadata in pinned host buffers via `replay_from_lists` with an event guard before overwriting host staging.
+
+On L4 ([l4_m6_minserve.json](../results/l4_m6_minserve.json)), `minserve` with CUDA Graphs moved from `94.5%` to `86.0%` of `vLLM 0.35.0` up to `100.7%` to `101.5%` across `B=1` through `B=32`. On the 32-request shared-prefix burst, throughput jumped from `730.8` to `992.8 tok/s` (`99.2%` of `vLLM`). Re-running M6 on A100-80GB is the next check to confirm how much of the `2.35 ms` decode gap and `Prefix32` gap close at `2039 GB/s`.
+
 ## What is missing and what I would build next
 
 These results come from a single-GPU prototype with clear holes left to fill:
 
-- Missing operator fusion (`fused_add_rms_norm`, fused QKV and gate-up projections, fused `SwiGLU`) and piecewise CUDA Graphs for prefill explain most of the gap to `vLLM`. They hold `B=1` decode to `76.9%` of HBM ceiling on L4 and `37.4%` on A100-80GB.
-- `paged_decode_attention` assigns one thread block per head and sequence without splitting long contexts across SMs.
-- Stochastic speculative decoding needs top-k pre-filtering or a GPU Gumbel sampler so `logits_to_probs` stops sorting `151,936` logits per draft step.
+- M6 is verified on L4, while the A100-80GB re-benchmark against `a100_vllm_comparison.json` is pending GPU availability. Piecewise CUDA Graphs for mixed prefill steps remain unimplemented if eager dispatch still hurts `Prefix32` on A100-80GB.
+- `top_p` without `top_k` still sorts all `151,936` logits inside `logits_to_probs`. Stochastic speculative decoding needs a GPU Gumbel sampler or default `top_k` cap to avoid that sort.
 - Weight and KV quantization (`W4A16` or FP8 KV) are modeled in `roofline.py` (`3.5x` theoretical decode speedup at `B=1`) but not implemented in the Triton kernels or weight loader.

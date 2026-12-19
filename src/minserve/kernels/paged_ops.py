@@ -114,6 +114,78 @@ def paged_decode_attention_ref(
     return out
 
 
+def paged_prefill_attention_ref(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    q_starts: torch.Tensor,
+    kv_lens: torch.Tensor,
+    start_positions: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_q_len: int,
+    scale: float,
+) -> torch.Tensor:
+    """PyTorch reference for batched ragged paged prefill attention."""
+    del max_q_len
+    if q.shape[0] == 0 or kv_lens.numel() == 0:
+        return torch.empty_like(q)
+
+    num_q_heads = q.shape[1]
+    head_dim = q.shape[2]
+    num_kv_heads = k_cache.shape[1]
+    block_size = k_cache.shape[2]
+    use_gqa = num_kv_heads != num_q_heads
+    num_seqs = int(kv_lens.numel())
+    out = torch.empty_like(q)
+
+    for i in range(num_seqs):
+        q_start = int(q_starts[i].item())
+        q_end = int(q_starts[i + 1].item())
+        q_len = q_end - q_start
+        if q_len <= 0:
+            continue
+        kv_len = int(kv_lens[i].item())
+        start_pos = int(start_positions[i].item())
+        num_blks = (kv_len + block_size - 1) // block_size
+        blk_ids = block_tables[i, :num_blks].to(torch.long)
+        k_seq = (
+            k_cache.index_select(0, blk_ids)
+            .permute(1, 0, 2, 3)
+            .reshape(num_kv_heads, -1, head_dim)[:, :kv_len, :]
+        )
+        v_seq = (
+            v_cache.index_select(0, blk_ids)
+            .permute(1, 0, 2, 3)
+            .reshape(num_kv_heads, -1, head_dim)[:, :kv_len, :]
+        )
+        q_i = q[q_start:q_end].transpose(0, 1).unsqueeze(0)
+        if start_pos == 0 and kv_len == q_len:
+            out_i = F.scaled_dot_product_attention(
+                q_i,
+                k_seq.unsqueeze(0),
+                v_seq.unsqueeze(0),
+                is_causal=True,
+                scale=scale,
+                enable_gqa=use_gqa,
+            )
+        else:
+            q_pos = torch.arange(start_pos, start_pos + q_len, device=q.device).unsqueeze(1)
+            k_pos = torch.arange(0, kv_len, device=q.device).unsqueeze(0)
+            mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+            out_i = F.scaled_dot_product_attention(
+                q_i,
+                k_seq.unsqueeze(0),
+                v_seq.unsqueeze(0),
+                attn_mask=mask,
+                is_causal=False,
+                scale=scale,
+                enable_gqa=use_gqa,
+            )
+        out[q_start:q_end] = out_i[0].transpose(0, 1)
+
+    return out
+
+
 if TRITON_AVAILABLE:
 
     @triton.jit
@@ -201,7 +273,7 @@ if TRITON_AVAILABLE:
                 tl.store(vc_base + HALF_D + offs, v2.to(v_cache_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
-    def _paged_decode_attn_kernel(
+    def _paged_decode_attn_gqa_kernel(
         q_ptr,
         k_cache_ptr,
         v_cache_ptr,
@@ -223,73 +295,428 @@ if TRITON_AVAILABLE:
         so_b,
         so_h,
         NUM_KV_GROUPS: tl.constexpr,
+        BLOCK_G: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         BLOCK_S: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ) -> None:
         seq_idx = tl.program_id(0)
-        q_head_idx = tl.program_id(1)
-        kv_head_idx = q_head_idx // NUM_KV_GROUPS
+        kv_head_idx = tl.program_id(1)
+        q_head_start = kv_head_idx * NUM_KV_GROUPS
 
         ctx_len = tl.load(context_lens_ptr + seq_idx * sctx_b)
+        g_offs = tl.arange(0, BLOCK_G)
+        g_mask = g_offs < NUM_KV_GROUPS
         d_offs = tl.arange(0, BLOCK_D)
         d_mask = d_offs < HEAD_DIM
         s_offs = tl.arange(0, BLOCK_S)
 
-        q_vec = tl.load(
-            q_ptr + seq_idx * sq_b + q_head_idx * sq_h + d_offs,
-            mask=d_mask,
+        q_ptrs = (
+            q_ptr
+            + seq_idx * sq_b
+            + (q_head_start + g_offs[:, None]) * sq_h
+            + d_offs[None, :]
+        )
+        q_mat = tl.load(
+            q_ptrs,
+            mask=g_mask[:, None] & d_mask[None, :],
             other=0.0,
-        ).to(tl.float32)
+        ).to(k_cache_ptr.dtype.element_ty)
 
-        m_i = tl.zeros([1], dtype=tl.float32) - float("inf")
-        l_i = tl.zeros([1], dtype=tl.float32)
-        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_G, BLOCK_D], dtype=tl.float32)
 
-        num_blocks = (ctx_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-        for blk_idx in range(0, num_blocks):
-            phys_block = tl.load(block_tables_ptr + seq_idx * sbt_b + blk_idx * sbt_k).to(tl.int64)
-            tok_pos = blk_idx * BLOCK_SIZE + s_offs
-            tok_mask = (s_offs < BLOCK_SIZE) & (tok_pos < ctx_len)
-            kv_mask = tok_mask[:, None] & d_mask[None, :]
+        if ctx_len > 0:
+            num_blocks = (ctx_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+            for blk_idx in range(0, num_blocks):
+                phys_block = tl.load(
+                    block_tables_ptr + seq_idx * sbt_b + blk_idx * sbt_k
+                ).to(tl.int64)
+                tok_pos = blk_idx * BLOCK_SIZE + s_offs
+                tok_mask = (s_offs < BLOCK_SIZE) & (tok_pos < ctx_len)
+                kv_mask = tok_mask[:, None] & d_mask[None, :]
 
-            k_ptrs = (
-                k_cache_ptr
-                + phys_block * skc_b
-                + kv_head_idx * skc_h
-                + s_offs[:, None] * skc_s
-                + d_offs[None, :]
-            )
-            v_ptrs = (
-                v_cache_ptr
-                + phys_block * svc_b
-                + kv_head_idx * svc_h
-                + s_offs[:, None] * svc_s
-                + d_offs[None, :]
-            )
+                k_ptrs = (
+                    k_cache_ptr
+                    + phys_block * skc_b
+                    + kv_head_idx * skc_h
+                    + s_offs[:, None] * skc_s
+                    + d_offs[None, :]
+                )
+                v_ptrs = (
+                    v_cache_ptr
+                    + phys_block * svc_b
+                    + kv_head_idx * svc_h
+                    + s_offs[:, None] * svc_s
+                    + d_offs[None, :]
+                )
 
-            k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0).to(tl.float32)
-            v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0).to(tl.float32)
+                k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
 
-            scores = tl.sum(k_blk * q_vec[None, :], axis=1) * scale
-            scores = tl.where(tok_mask, scores, -float("inf"))
+                scores = (
+                    tl.dot(q_mat, tl.trans(k_blk), out_dtype=tl.float32, input_precision="ieee")
+                    * scale
+                )
+                scores = tl.where(tok_mask[None, :], scores, -float("inf"))
 
-            m_blk = tl.max(scores, axis=0)
-            m_new = tl.maximum(m_i, m_blk)
-            alpha = tl.exp(m_i - m_new)
-            p = tl.exp(scores - m_new)
-            l_i = l_i * alpha + tl.sum(p, axis=0)
-            acc = acc * alpha + tl.sum(p[:, None] * v_blk, axis=0)
-            m_i = m_new
+                m_blk = tl.max(scores, axis=1)
+                m_new = tl.maximum(m_i, m_blk)
+                m_safe = tl.where(m_new > -float("inf"), m_new, 0.0)
+                alpha = tl.where(m_new > -float("inf"), tl.exp(m_i - m_safe), 0.0)
+                p = tl.where(tok_mask[None, :], tl.exp(scores - m_safe[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(
+                    p.to(v_blk.dtype), v_blk, out_dtype=tl.float32, input_precision="ieee"
+                )
+                m_i = m_new
 
         l_safe = tl.where(l_i > 0.0, l_i, 1.0)
-        out_vec = (acc / l_safe).to(out_ptr.dtype.element_ty)
+        out_mat = (acc / l_safe[:, None]).to(out_ptr.dtype.element_ty)
+        out_ptrs = (
+            out_ptr
+            + seq_idx * so_b
+            + (q_head_start + g_offs[:, None]) * so_h
+            + d_offs[None, :]
+        )
+        tl.store(out_ptrs, out_mat, mask=g_mask[:, None] & d_mask[None, :])
+
+    @triton.jit
+    def _paged_decode_attn_splitk_kernel(
+        q_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        block_tables_ptr,
+        context_lens_ptr,
+        mid_acc_ptr,
+        mid_m_ptr,
+        mid_l_ptr,
+        scale,
+        sq_b,
+        sq_h,
+        skc_b,
+        skc_h,
+        skc_s,
+        svc_b,
+        svc_h,
+        svc_s,
+        sbt_b,
+        sbt_k,
+        sctx_b,
+        sma_b,
+        sma_h,
+        sma_sp,
+        smm_b,
+        smm_h,
+        smm_sp,
+        sml_b,
+        sml_h,
+        sml_sp,
+        NUM_KV_GROUPS: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ) -> None:
+        seq_idx = tl.program_id(0)
+        kv_head_idx = tl.program_id(1)
+        split_idx = tl.program_id(2)
+        q_head_start = kv_head_idx * NUM_KV_GROUPS
+
+        ctx_len = tl.load(context_lens_ptr + seq_idx * sctx_b)
+        g_offs = tl.arange(0, BLOCK_G)
+        g_mask = g_offs < NUM_KV_GROUPS
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < HEAD_DIM
+        s_offs = tl.arange(0, BLOCK_S)
+
+        m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_G, BLOCK_D], dtype=tl.float32)
+
+        if ctx_len > 0:
+            num_blocks = (ctx_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+            blks_per_split = tl.cdiv(num_blocks, NUM_SPLITS)
+            start_blk = split_idx * blks_per_split
+            if start_blk < num_blocks:
+                end_blk = tl.minimum(start_blk + blks_per_split, num_blocks)
+                q_ptrs = (
+                    q_ptr
+                    + seq_idx * sq_b
+                    + (q_head_start + g_offs[:, None]) * sq_h
+                    + d_offs[None, :]
+                )
+                q_mat = tl.load(
+                    q_ptrs,
+                    mask=g_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                ).to(k_cache_ptr.dtype.element_ty)
+
+                for blk_idx in range(start_blk, end_blk):
+                    phys_block = tl.load(
+                        block_tables_ptr + seq_idx * sbt_b + blk_idx * sbt_k
+                    ).to(tl.int64)
+                    tok_pos = blk_idx * BLOCK_SIZE + s_offs
+                    tok_mask = (s_offs < BLOCK_SIZE) & (tok_pos < ctx_len)
+                    kv_mask = tok_mask[:, None] & d_mask[None, :]
+
+                    k_ptrs = (
+                        k_cache_ptr
+                        + phys_block * skc_b
+                        + kv_head_idx * skc_h
+                        + s_offs[:, None] * skc_s
+                        + d_offs[None, :]
+                    )
+                    v_ptrs = (
+                        v_cache_ptr
+                        + phys_block * svc_b
+                        + kv_head_idx * svc_h
+                        + s_offs[:, None] * svc_s
+                        + d_offs[None, :]
+                    )
+
+                    k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                    v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+
+                    scores = (
+                        tl.dot(
+                            q_mat,
+                            tl.trans(k_blk),
+                            out_dtype=tl.float32,
+                            input_precision="ieee",
+                        )
+                        * scale
+                    )
+                    scores = tl.where(tok_mask[None, :], scores, -float("inf"))
+
+                    m_blk = tl.max(scores, axis=1)
+                    m_new = tl.maximum(m_i, m_blk)
+                    m_safe = tl.where(m_new > -float("inf"), m_new, 0.0)
+                    alpha = tl.where(m_new > -float("inf"), tl.exp(m_i - m_safe), 0.0)
+                    p = tl.where(tok_mask[None, :], tl.exp(scores - m_safe[:, None]), 0.0)
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    acc = acc * alpha[:, None] + tl.dot(
+                        p.to(v_blk.dtype), v_blk, out_dtype=tl.float32, input_precision="ieee"
+                    )
+                    m_i = m_new
+
+        ma_ptrs = (
+            mid_acc_ptr
+            + seq_idx * sma_b
+            + (q_head_start + g_offs[:, None]) * sma_h
+            + split_idx * sma_sp
+            + d_offs[None, :]
+        )
+        tl.store(ma_ptrs, acc, mask=g_mask[:, None] & d_mask[None, :])
+        mm_ptrs = (
+            mid_m_ptr
+            + seq_idx * smm_b
+            + (q_head_start + g_offs) * smm_h
+            + split_idx * smm_sp
+        )
+        tl.store(mm_ptrs, m_i, mask=g_mask)
+        ml_ptrs = (
+            mid_l_ptr
+            + seq_idx * sml_b
+            + (q_head_start + g_offs) * sml_h
+            + split_idx * sml_sp
+        )
+        tl.store(ml_ptrs, l_i, mask=g_mask)
+
+    @triton.jit
+    def _paged_decode_attn_reduce_kernel(
+        mid_acc_ptr,
+        mid_m_ptr,
+        mid_l_ptr,
+        out_ptr,
+        sma_b,
+        sma_h,
+        sma_sp,
+        smm_b,
+        smm_h,
+        smm_sp,
+        sml_b,
+        sml_h,
+        sml_sp,
+        so_b,
+        so_h,
+        NUM_SPLITS: tl.constexpr,
+        BLOCK_SPLITS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ) -> None:
+        seq_idx = tl.program_id(0)
+        q_head_idx = tl.program_id(1)
+
+        s_offs = tl.arange(0, BLOCK_SPLITS)
+        s_mask = s_offs < NUM_SPLITS
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < HEAD_DIM
+
+        m_s = tl.load(
+            mid_m_ptr + seq_idx * smm_b + q_head_idx * smm_h + s_offs * smm_sp,
+            mask=s_mask,
+            other=-float("inf"),
+        )
+        l_s = tl.load(
+            mid_l_ptr + seq_idx * sml_b + q_head_idx * sml_h + s_offs * sml_sp,
+            mask=s_mask,
+            other=0.0,
+        )
+        acc_s = tl.load(
+            mid_acc_ptr
+            + seq_idx * sma_b
+            + q_head_idx * sma_h
+            + s_offs[:, None] * sma_sp
+            + d_offs[None, :],
+            mask=s_mask[:, None] & d_mask[None, :],
+            other=0.0,
+        )
+
+        valid = s_mask & (l_s > 0.0)
+        m_valid = tl.where(valid, m_s, -float("inf"))
+        m_max = tl.max(m_valid, axis=0)
+        m_safe = tl.where(m_max > -float("inf"), m_max, 0.0)
+        w_s = tl.where(valid, tl.exp(m_valid - m_safe), 0.0)
+        l_total = tl.sum(w_s * l_s, axis=0)
+        l_safe = tl.where(l_total > 0.0, l_total, 1.0)
+        out_vec = tl.where(
+            l_total > 0.0,
+            tl.sum(w_s[:, None] * acc_s, axis=0) / l_safe,
+            0.0,
+        )
         tl.store(
             out_ptr + seq_idx * so_b + q_head_idx * so_h + d_offs,
-            out_vec,
+            out_vec.to(out_ptr.dtype.element_ty),
             mask=d_mask,
         )
+
+    @triton.jit
+    def _paged_prefill_attn_kernel(
+        q_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        q_starts_ptr,
+        kv_lens_ptr,
+        start_pos_ptr,
+        block_tables_ptr,
+        out_ptr,
+        scale,
+        sq_t,
+        sq_h,
+        skc_b,
+        skc_h,
+        skc_s,
+        svc_b,
+        svc_h,
+        svc_s,
+        sqs_i,
+        skvl_i,
+        ssp_i,
+        sbt_b,
+        sbt_k,
+        so_t,
+        so_h,
+        NUM_KV_GROUPS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ) -> None:
+        q_tile = tl.program_id(0)
+        seq_idx = tl.program_id(1)
+        q_head_idx = tl.program_id(2)
+        kv_head_idx = q_head_idx // NUM_KV_GROUPS
+
+        q_start = tl.load(q_starts_ptr + seq_idx * sqs_i)
+        q_end = tl.load(q_starts_ptr + (seq_idx + 1) * sqs_i)
+        q_len = q_end - q_start
+        if q_tile * BLOCK_M >= q_len:
+            return
+
+        kv_len = tl.load(kv_lens_ptr + seq_idx * skvl_i)
+        start_pos = tl.load(start_pos_ptr + seq_idx * ssp_i)
+
+        q_offs = q_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+        q_mask = q_offs < q_len
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < HEAD_DIM
+        s_offs = tl.arange(0, BLOCK_S)
+
+        q_ptrs = q_ptr + (q_start + q_offs[:, None]) * sq_t + q_head_idx * sq_h + d_offs[None, :]
+        q_blk = tl.load(
+            q_ptrs,
+            mask=q_mask[:, None] & d_mask[None, :],
+            other=0.0,
+        ).to(k_cache_ptr.dtype.element_ty)
+
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+
+        q_abs_pos = start_pos + q_offs
+        max_kv_pos = tl.minimum(kv_len, start_pos + tl.minimum((q_tile + 1) * BLOCK_M, q_len))
+        if max_kv_pos > 0:
+            num_blks = (max_kv_pos + BLOCK_SIZE - 1) // BLOCK_SIZE
+            for blk_idx in range(0, num_blks):
+                phys_block = tl.load(
+                    block_tables_ptr + seq_idx * sbt_b + blk_idx * sbt_k
+                ).to(tl.int64)
+                k_abs_pos = blk_idx * BLOCK_SIZE + s_offs
+                kv_tok_mask = (s_offs < BLOCK_SIZE) & (k_abs_pos < kv_len)
+                kv_mask = kv_tok_mask[:, None] & d_mask[None, :]
+
+                k_ptrs = (
+                    k_cache_ptr
+                    + phys_block * skc_b
+                    + kv_head_idx * skc_h
+                    + s_offs[:, None] * skc_s
+                    + d_offs[None, :]
+                )
+                v_ptrs = (
+                    v_cache_ptr
+                    + phys_block * svc_b
+                    + kv_head_idx * svc_h
+                    + s_offs[:, None] * svc_s
+                    + d_offs[None, :]
+                )
+
+                k_blk = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                v_blk = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+
+                scores = (
+                    tl.dot(q_blk, tl.trans(k_blk), out_dtype=tl.float32, input_precision="ieee")
+                    * scale
+                )
+                causal_mask = (
+                    kv_tok_mask[None, :]
+                    & (k_abs_pos[None, :] <= q_abs_pos[:, None])
+                    & q_mask[:, None]
+                )
+                scores = tl.where(causal_mask, scores, -float("inf"))
+
+                m_blk = tl.max(scores, axis=1)
+                m_new = tl.maximum(m_i, m_blk)
+                m_safe = tl.where(m_new > -float("inf"), m_new, 0.0)
+                alpha = tl.where(m_new > -float("inf"), tl.exp(m_i - m_safe), 0.0)
+                p = tl.where(causal_mask, tl.exp(scores - m_safe[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(
+                    p.to(v_blk.dtype), v_blk, out_dtype=tl.float32, input_precision="ieee"
+                )
+                m_i = m_new
+
+        l_safe = tl.where(l_i > 0.0, l_i, 1.0)
+        out_blk = (acc / l_safe[:, None]).to(out_ptr.dtype.element_ty)
+        out_ptrs = (
+            out_ptr + (q_start + q_offs[:, None]) * so_t + q_head_idx * so_h + d_offs[None, :]
+        )
+        tl.store(out_ptrs, out_blk, mask=q_mask[:, None] & d_mask[None, :])
 
 
 def fused_rope_and_kv_write(
@@ -373,7 +800,7 @@ def paged_decode_attention(
     scale: float,
     use_triton: bool = True,
 ) -> torch.Tensor:
-    """Compute GQA-aware single-query decode attention over paged KV blocks."""
+    """Compute GQA head-grouped Split-K FlashDecoding attention over paged KV blocks."""
     if not (use_triton and TRITON_AVAILABLE and q.is_cuda):
         return paged_decode_attention_ref(q, k_cache, v_cache, block_tables, context_lens, scale)
 
@@ -387,18 +814,62 @@ def paged_decode_attention(
     num_kv_heads = k_cache.shape[1]
     block_size = k_cache.shape[2]
     num_kv_groups = num_q_heads // num_kv_heads
-    block_s = max(2, triton.next_power_of_2(block_size))
+    block_g = max(16, triton.next_power_of_2(num_kv_groups))
+    block_s = max(16, triton.next_power_of_2(block_size))
     block_d = max(16, triton.next_power_of_2(head_dim))
 
+    # Static split count keyed only on (bsz, num_kv_heads) so CUDA Graph capture stays valid
+    num_splits = min(16, max(1, 64 // max(bsz * num_kv_heads, 1)))
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    grid = (bsz, num_q_heads)
-    _paged_decode_attn_kernel[grid](
+
+    if num_splits == 1:
+        grid = (bsz, num_kv_heads)
+        _paged_decode_attn_gqa_kernel[grid](
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            context_lens,
+            out,
+            scale,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+            block_tables.stride(0),
+            block_tables.stride(1),
+            context_lens.stride(0),
+            out.stride(0),
+            out.stride(1),
+            NUM_KV_GROUPS=num_kv_groups,
+            BLOCK_G=block_g,
+            BLOCK_SIZE=block_size,
+            BLOCK_S=block_s,
+            HEAD_DIM=head_dim,
+            BLOCK_D=block_d,
+        )
+        return out
+
+    mid_acc = torch.empty(
+        (bsz, num_q_heads, num_splits, head_dim), dtype=torch.float32, device=q.device
+    )
+    mid_m = torch.empty((bsz, num_q_heads, num_splits), dtype=torch.float32, device=q.device)
+    mid_l = torch.empty((bsz, num_q_heads, num_splits), dtype=torch.float32, device=q.device)
+
+    grid_stage1 = (bsz, num_kv_heads, num_splits)
+    _paged_decode_attn_splitk_kernel[grid_stage1](
         q,
         k_cache,
         v_cache,
         block_tables,
         context_lens,
-        out,
+        mid_acc,
+        mid_m,
+        mid_l,
         scale,
         q.stride(0),
         q.stride(1),
@@ -411,9 +882,121 @@ def paged_decode_attention(
         block_tables.stride(0),
         block_tables.stride(1),
         context_lens.stride(0),
+        mid_acc.stride(0),
+        mid_acc.stride(1),
+        mid_acc.stride(2),
+        mid_m.stride(0),
+        mid_m.stride(1),
+        mid_m.stride(2),
+        mid_l.stride(0),
+        mid_l.stride(1),
+        mid_l.stride(2),
+        NUM_KV_GROUPS=num_kv_groups,
+        NUM_SPLITS=num_splits,
+        BLOCK_G=block_g,
+        BLOCK_SIZE=block_size,
+        BLOCK_S=block_s,
+        HEAD_DIM=head_dim,
+        BLOCK_D=block_d,
+    )
+
+    block_splits = triton.next_power_of_2(num_splits)
+    grid_stage2 = (bsz, num_q_heads)
+    _paged_decode_attn_reduce_kernel[grid_stage2](
+        mid_acc,
+        mid_m,
+        mid_l,
+        out,
+        mid_acc.stride(0),
+        mid_acc.stride(1),
+        mid_acc.stride(2),
+        mid_m.stride(0),
+        mid_m.stride(1),
+        mid_m.stride(2),
+        mid_l.stride(0),
+        mid_l.stride(1),
+        mid_l.stride(2),
+        out.stride(0),
+        out.stride(1),
+        NUM_SPLITS=num_splits,
+        BLOCK_SPLITS=block_splits,
+        HEAD_DIM=head_dim,
+        BLOCK_D=block_d,
+    )
+    return out
+
+
+def paged_prefill_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    q_starts: torch.Tensor,
+    kv_lens: torch.Tensor,
+    start_positions: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_q_len: int,
+    scale: float,
+    use_triton: bool = True,
+) -> torch.Tensor:
+    """Compute batched ragged causal prefill attention directly over PagedKVCache blocks."""
+    if not (use_triton and TRITON_AVAILABLE and q.is_cuda):
+        return paged_prefill_attention_ref(
+            q,
+            k_cache,
+            v_cache,
+            q_starts,
+            kv_lens,
+            start_positions,
+            block_tables,
+            max_q_len,
+            scale,
+        )
+
+    num_seqs = int(kv_lens.numel())
+    if q.shape[0] == 0 or num_seqs == 0 or max_q_len <= 0:
+        return torch.empty_like(q)
+
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+
+    num_q_heads = q.shape[1]
+    head_dim = q.shape[2]
+    num_kv_heads = k_cache.shape[1]
+    block_size = k_cache.shape[2]
+    num_kv_groups = num_q_heads // num_kv_heads
+    block_m = 32
+    block_s = max(16, triton.next_power_of_2(block_size))
+    block_d = max(16, triton.next_power_of_2(head_dim))
+
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    grid = (triton.cdiv(max_q_len, block_m), num_seqs, num_q_heads)
+    _paged_prefill_attn_kernel[grid](
+        q,
+        k_cache,
+        v_cache,
+        q_starts,
+        kv_lens,
+        start_positions,
+        block_tables,
+        out,
+        scale,
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        q_starts.stride(0),
+        kv_lens.stride(0),
+        start_positions.stride(0),
+        block_tables.stride(0),
+        block_tables.stride(1),
         out.stride(0),
         out.stride(1),
         NUM_KV_GROUPS=num_kv_groups,
+        BLOCK_M=block_m,
         BLOCK_SIZE=block_size,
         BLOCK_S=block_s,
         HEAD_DIM=head_dim,

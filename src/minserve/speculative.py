@@ -156,6 +156,7 @@ class _SingleSeqPagedRunner:
         self.device = next(model.parameters()).device
         self.dtype = next(model.parameters()).dtype
         self.max_seq_len = max_seq_len
+        self.model.model.rotary_emb.ensure_cache(max_seq_len)
         self.block_size = block_size
         self.use_triton = use_triton
 
@@ -239,6 +240,7 @@ class _SingleSeqPagedRunner:
                 sample_all_tokens=True,
             )
         else:
+            bt_slice = self.block_table[:num_blks]
             meta = PagedBatchMetadata(
                 slot_mapping=slot,
                 num_decode_seqs=0,
@@ -246,10 +248,22 @@ class _SingleSeqPagedRunner:
                 decode_context_lens=None,
                 prefill_query_lens=(n,),
                 prefill_start_positions=(start_pos,),
-                prefill_block_tables=(self.block_table[:num_blks],),
+                prefill_block_tables=(bt_slice,),
                 sample_indices=(n - 1,),
                 use_triton=self.use_triton,
                 sample_all_tokens=return_all_logits,
+                prefill_q_starts=torch.tensor([0, n], dtype=torch.int32, device=self.device),
+                prefill_kv_lens=torch.tensor([end_pos], dtype=torch.int32, device=self.device),
+                prefill_start_pos_tensor=torch.tensor(
+                    [start_pos], dtype=torch.int32, device=self.device
+                ),
+                prefill_block_tables_tensor=self._decode_bt_full[:, :num_blks],
+                prefill_max_q_len=n,
+                sample_indices_tensor=(
+                    None
+                    if return_all_logits
+                    else torch.tensor([n - 1], dtype=torch.long, device=self.device)
+                ),
             )
 
         logits = self.model.forward_paged(

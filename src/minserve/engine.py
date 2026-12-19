@@ -16,7 +16,7 @@ from minserve.cudagraph import (
 )
 from minserve.kv_cache import ContiguousKVCache, PagedKVCache, SlotKVCache
 from minserve.model import BatchMetadata, PagedBatchMetadata, QwenForCausalLM
-from minserve.sampler import SamplingParams, sample_next_token
+from minserve.sampler import SamplingParams, sample_batch, sample_next_token
 from minserve.scheduler import PagedScheduler, PagedSchedulerConfig, Scheduler, SchedulerConfig
 from minserve.sequence import Sequence
 
@@ -201,6 +201,7 @@ class ContinuousEngine:
         self.dtype = next(model.parameters()).dtype
 
         sched_cfg = scheduler_config or SchedulerConfig()
+        self.model.model.rotary_emb.ensure_cache(sched_cfg.max_model_len)
         self.kv_cache = SlotKVCache.from_config(
             self.model.config,
             max_num_seqs=sched_cfg.max_num_seqs,
@@ -394,6 +395,7 @@ class PagedEngine:
         self.dtype = next(model.parameters()).dtype
 
         sched_cfg = scheduler_config or PagedSchedulerConfig()
+        self.model.model.rotary_emb.ensure_cache(sched_cfg.max_model_len)
         self.kv_cache = PagedKVCache.from_config(
             self.model.config,
             num_blocks=sched_cfg.num_blocks,
@@ -510,21 +512,24 @@ class PagedEngine:
         for item in batch.items:
             seq = item.seq
             start_pos = seq.num_computed_tokens
-            all_toks = seq.all_tokens
-            toks = all_toks[start_pos : start_pos + item.num_tokens]
-
-            packed_tokens.extend(toks)
-            for pos in range(start_pos, start_pos + item.num_tokens):
-                packed_positions.append(pos)
-                blk_id = seq.block_table[pos // block_size]
-                slot_mapping.append(blk_id * block_size + (pos % block_size))
 
             if not item.is_prefill:
+                packed_tokens.append(seq.output_ids[-1])
+                packed_positions.append(start_pos)
+                blk_id = seq.block_table[start_pos // block_size]
+                slot_mapping.append(blk_id * block_size + (start_pos % block_size))
                 kv_len = start_pos + 1
                 num_blks = math.ceil(kv_len / block_size)
                 decode_block_tables_list.append(seq.block_table[:num_blks])
                 decode_context_lens_list.append(kv_len)
             else:
+                all_toks = seq.all_tokens
+                toks = all_toks[start_pos : start_pos + item.num_tokens]
+                packed_tokens.extend(toks)
+                for pos in range(start_pos, start_pos + item.num_tokens):
+                    packed_positions.append(pos)
+                    blk_id = seq.block_table[pos // block_size]
+                    slot_mapping.append(blk_id * block_size + (pos % block_size))
                 kv_len = start_pos + item.num_tokens
                 num_blks = math.ceil(kv_len / block_size)
                 prefill_query_lens.append(item.num_tokens)
@@ -536,37 +541,6 @@ class PagedEngine:
                 sample_seqs.append(seq)
             offset += item.num_tokens
 
-        input_tensor = torch.tensor(packed_tokens, dtype=torch.long, device=self.device)
-        pos_tensor = torch.tensor(packed_positions, dtype=torch.long, device=self.device)
-        slot_tensor = torch.tensor(slot_mapping, dtype=torch.int32, device=self.device)
-
-        if decode_context_lens_list:
-            max_dec_blks = max(len(bt) for bt in decode_block_tables_list)
-            padded_bt = [bt + [0] * (max_dec_blks - len(bt)) for bt in decode_block_tables_list]
-            decode_bt_tensor: torch.Tensor | None = torch.tensor(
-                padded_bt, dtype=torch.int32, device=self.device
-            )
-            decode_ctx_tensor: torch.Tensor | None = torch.tensor(
-                decode_context_lens_list, dtype=torch.int32, device=self.device
-            )
-        else:
-            decode_bt_tensor = None
-            decode_ctx_tensor = None
-
-        meta = PagedBatchMetadata(
-            slot_mapping=slot_tensor,
-            num_decode_seqs=len(decode_context_lens_list),
-            decode_block_tables=decode_bt_tensor,
-            decode_context_lens=decode_ctx_tensor,
-            prefill_query_lens=tuple(prefill_query_lens),
-            prefill_start_positions=tuple(prefill_start_positions),
-            prefill_block_tables=tuple(prefill_block_tables),
-            sample_indices=tuple(sample_indices),
-            use_triton=self.scheduler.config.use_triton,
-        )
-
-        _sync_device(self.device)
-        t0 = time.perf_counter()
         use_graph = (
             self.graph_runner is not None
             and not prefill_query_lens
@@ -576,21 +550,90 @@ class PagedEngine:
             )
             is not None
         )
+
+        t0 = time.perf_counter()
         if use_graph:
-            assert (
-                self.graph_runner is not None
-                and decode_bt_tensor is not None
-                and decode_ctx_tensor is not None
-            )
-            logits = self.graph_runner.replay(
-                input_ids=input_tensor,
-                position_ids=pos_tensor,
-                slot_mapping=slot_tensor,
-                block_tables=decode_bt_tensor,
-                context_lens=decode_ctx_tensor,
+            assert self.graph_runner is not None
+            logits = self.graph_runner.replay_from_lists(
+                input_ids=packed_tokens,
+                position_ids=packed_positions,
+                slot_mapping=slot_mapping,
+                block_tables=decode_block_tables_list,
+                context_lens=decode_context_lens_list,
             )
             self.cudagraph_replays += 1
         else:
+            input_tensor = torch.tensor(packed_tokens, dtype=torch.long, device=self.device)
+            pos_tensor = torch.tensor(packed_positions, dtype=torch.long, device=self.device)
+            slot_tensor = torch.tensor(slot_mapping, dtype=torch.int32, device=self.device)
+
+            if decode_context_lens_list:
+                max_dec_blks = max(len(bt) for bt in decode_block_tables_list)
+                padded_bt = [bt + [0] * (max_dec_blks - len(bt)) for bt in decode_block_tables_list]
+                decode_bt_tensor: torch.Tensor | None = torch.tensor(
+                    padded_bt, dtype=torch.int32, device=self.device
+                )
+                decode_ctx_tensor: torch.Tensor | None = torch.tensor(
+                    decode_context_lens_list, dtype=torch.int32, device=self.device
+                )
+            else:
+                decode_bt_tensor = None
+                decode_ctx_tensor = None
+
+            if prefill_query_lens:
+                q_starts_list = [0]
+                kv_lens_list: list[int] = []
+                for ql, sp in zip(prefill_query_lens, prefill_start_positions, strict=True):
+                    q_starts_list.append(q_starts_list[-1] + ql)
+                    kv_lens_list.append(sp + ql)
+                max_pre_blks = max(len(bt) for bt in prefill_block_tables)
+                padded_pre_bt = [
+                    list(bt) + [0] * (max_pre_blks - len(bt)) for bt in prefill_block_tables
+                ]
+                prefill_q_starts: torch.Tensor | None = torch.tensor(
+                    q_starts_list, dtype=torch.int32, device=self.device
+                )
+                prefill_kv_lens: torch.Tensor | None = torch.tensor(
+                    kv_lens_list, dtype=torch.int32, device=self.device
+                )
+                prefill_start_pos_tensor: torch.Tensor | None = torch.tensor(
+                    prefill_start_positions, dtype=torch.int32, device=self.device
+                )
+                prefill_bt_tensor: torch.Tensor | None = torch.tensor(
+                    padded_pre_bt, dtype=torch.int32, device=self.device
+                )
+                prefill_max_q_len = max(prefill_query_lens)
+            else:
+                prefill_q_starts = None
+                prefill_kv_lens = None
+                prefill_start_pos_tensor = None
+                prefill_bt_tensor = None
+                prefill_max_q_len = 0
+
+            sample_all_tokens = not prefill_query_lens and len(sample_indices) == len(packed_tokens)
+            sample_indices_tensor: torch.Tensor | None = (
+                None
+                if sample_all_tokens
+                else torch.tensor(sample_indices, dtype=torch.long, device=self.device)
+            )
+            meta = PagedBatchMetadata(
+                slot_mapping=slot_tensor,
+                num_decode_seqs=len(decode_context_lens_list),
+                decode_block_tables=decode_bt_tensor,
+                decode_context_lens=decode_ctx_tensor,
+                prefill_query_lens=tuple(prefill_query_lens),
+                prefill_start_positions=tuple(prefill_start_positions),
+                prefill_block_tables=tuple(prefill_block_tables),
+                sample_indices=tuple(sample_indices),
+                use_triton=self.scheduler.config.use_triton,
+                sample_all_tokens=sample_all_tokens,
+                prefill_q_starts=prefill_q_starts,
+                prefill_kv_lens=prefill_kv_lens,
+                prefill_start_pos_tensor=prefill_start_pos_tensor,
+                prefill_block_tables_tensor=prefill_bt_tensor,
+                prefill_max_q_len=prefill_max_q_len,
+                sample_indices_tensor=sample_indices_tensor,
+            )
             logits = self.model.forward_paged(
                 input_ids=input_tensor,
                 position_ids=pos_tensor,
@@ -598,21 +641,24 @@ class PagedEngine:
                 meta=meta,
             )
 
+        prefix_cache_enabled = self.block_manager.enable_prefix_caching
         for item in batch.items:
-            item.seq.num_computed_tokens += item.num_tokens
-            self.scheduler.post_step_register_blocks(item.seq)
+            old_computed = item.seq.num_computed_tokens
+            new_computed = old_computed + item.num_tokens
+            item.seq.num_computed_tokens = new_computed
+            if prefix_cache_enabled and (new_computed // block_size) > (old_computed // block_size):
+                self.scheduler.post_step_register_blocks(item.seq)
+
+        sampled_ids = sample_batch(logits, [s.sampling_params for s in sample_seqs])
+        if not sample_seqs:
+            _sync_device(self.device)
+        now = time.perf_counter()
 
         emitted: list[tuple[int, int]] = []
         eos_default = self.model.config.eos_token_id
         max_model_len = self.scheduler.config.max_model_len
 
-        _sync_device(self.device)
-        now = time.perf_counter()
-
-        for row_idx, seq in enumerate(sample_seqs):
-            tok_id = int(
-                sample_next_token(logits[row_idx : row_idx + 1], seq.sampling_params).item()
-            )
+        for seq, tok_id in zip(sample_seqs, sampled_ids, strict=True):
             seq.output_ids.append(tok_id)
             if seq.first_token_time_s is None:
                 seq.first_token_time_s = now

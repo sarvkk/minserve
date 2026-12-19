@@ -68,6 +68,16 @@ class CUDAGraphRunner:
         )
         self.context_lens = torch.zeros((self.max_bsz,), dtype=torch.int32, device=self.device)
 
+        pin = self.device.type == "cuda"
+        self._input_ids_cpu = torch.zeros((self.max_bsz,), dtype=torch.long, pin_memory=pin)
+        self._position_ids_cpu = torch.zeros((self.max_bsz,), dtype=torch.long, pin_memory=pin)
+        self._slot_mapping_cpu = torch.full((self.max_bsz,), -1, dtype=torch.int32, pin_memory=pin)
+        self._block_tables_cpu = torch.zeros(
+            (self.max_bsz, self.max_blocks_per_seq), dtype=torch.int32, pin_memory=pin
+        )
+        self._context_lens_cpu = torch.zeros((self.max_bsz,), dtype=torch.int32, pin_memory=pin)
+        self._h2d_done: torch.cuda.Event | None = torch.cuda.Event() if pin else None
+
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.outputs: dict[int, torch.Tensor] = {}
         self.is_captured: bool = False
@@ -165,6 +175,20 @@ class CUDAGraphRunner:
             self.context_lens[actual_bsz:graph_bsz].zero_()
         return actual_bsz
 
+    def _execute_bucket(self, actual_bsz: int, graph_bsz: int) -> torch.Tensor:
+        if self.is_captured:
+            self.graphs[graph_bsz].replay()
+            return self.outputs[graph_bsz][:actual_bsz]
+
+        meta = self._make_meta(graph_bsz)
+        out = self.model.forward_paged(
+            self.input_ids[:graph_bsz],
+            self.position_ids[:graph_bsz],
+            self.kv_cache,
+            meta,
+        )
+        return out[:actual_bsz]
+
     @torch.inference_mode()
     def replay(
         self,
@@ -184,15 +208,62 @@ class CUDAGraphRunner:
         self.prepare_buffers(
             input_ids, position_ids, slot_mapping, block_tables, context_lens, graph_bsz
         )
-        if self.is_captured:
-            self.graphs[graph_bsz].replay()
-            return self.outputs[graph_bsz][:actual_bsz]
+        return self._execute_bucket(actual_bsz, graph_bsz)
 
-        meta = self._make_meta(graph_bsz)
-        out = self.model.forward_paged(
-            self.input_ids[:graph_bsz],
-            self.position_ids[:graph_bsz],
-            self.kv_cache,
-            meta,
-        )
-        return out[:actual_bsz]
+    @torch.inference_mode()
+    def replay_from_lists(
+        self,
+        input_ids: list[int],
+        position_ids: list[int],
+        slot_mapping: list[int],
+        block_tables: list[list[int]],
+        context_lens: list[int],
+    ) -> torch.Tensor:
+        """Stage Python lists into pinned host buffers and replay with non-blocking H2D copies."""
+        actual_bsz = len(input_ids)
+        graph_bsz = select_graph_batch_size(actual_bsz, self.batch_sizes)
+        if graph_bsz is None:
+            raise ValueError(
+                f"Decode batch size {actual_bsz} exceeds max bucket {self.batch_sizes[-1]}"
+            )
+
+        max_cols = max((len(bt) for bt in block_tables), default=0)
+        if max_cols > self.max_blocks_per_seq:
+            raise ValueError(
+                f"block_tables width {max_cols} exceeds "
+                f"max_blocks_per_seq={self.max_blocks_per_seq}"
+            )
+
+        if self._h2d_done is not None:
+            self._h2d_done.synchronize()
+
+        self._input_ids_cpu[:actual_bsz].copy_(torch.tensor(input_ids, dtype=torch.long))
+        self._position_ids_cpu[:actual_bsz].copy_(torch.tensor(position_ids, dtype=torch.long))
+        self._slot_mapping_cpu[:actual_bsz].copy_(torch.tensor(slot_mapping, dtype=torch.int32))
+        self._context_lens_cpu[:actual_bsz].copy_(torch.tensor(context_lens, dtype=torch.int32))
+        if max_cols > 0:
+            padded_bt = [bt + [0] * (max_cols - len(bt)) for bt in block_tables]
+            self._block_tables_cpu[:actual_bsz, :max_cols].copy_(
+                torch.tensor(padded_bt, dtype=torch.int32)
+            )
+            if max_cols < self.max_blocks_per_seq:
+                self._block_tables_cpu[:actual_bsz, max_cols:].zero_()
+
+        if graph_bsz > actual_bsz:
+            self._input_ids_cpu[actual_bsz:graph_bsz].zero_()
+            self._position_ids_cpu[actual_bsz:graph_bsz].zero_()
+            self._slot_mapping_cpu[actual_bsz:graph_bsz].fill_(-1)
+            self._context_lens_cpu[actual_bsz:graph_bsz].zero_()
+
+        self.input_ids[:graph_bsz].copy_(self._input_ids_cpu[:graph_bsz], non_blocking=True)
+        self.position_ids[:graph_bsz].copy_(self._position_ids_cpu[:graph_bsz], non_blocking=True)
+        self.slot_mapping[:graph_bsz].copy_(self._slot_mapping_cpu[:graph_bsz], non_blocking=True)
+        if max_cols > 0:
+            self.block_tables[:actual_bsz].copy_(
+                self._block_tables_cpu[:actual_bsz], non_blocking=True
+            )
+        self.context_lens[:graph_bsz].copy_(self._context_lens_cpu[:graph_bsz], non_blocking=True)
+        if self._h2d_done is not None:
+            self._h2d_done.record()
+
+        return self._execute_bucket(actual_bsz, graph_bsz)

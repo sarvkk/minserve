@@ -1,0 +1,30 @@
+{
+  "skipped": false,
+  "device": "NVIDIA L4",
+  "num_checks": 126,
+  "all_passed": true,
+  "max_diff_f32": 3.2186508178710938e-06,
+  "max_diff_bf16": 0.0625,
+  "microbench": {
+    "decode_b1_ctx2048": {
+      "triton_ms": 0.1539259999958631,
+      "pytorch_ref_ms": 0.296175000016774,
+      "speedup": 1.924138872086158
+    },
+    "decode_b16_ctx1024": {
+      "triton_ms": 0.14913200001842597,
+      "pytorch_ref_ms": 3.4891369999741073,
+      "speedup": 23.396299919152213
+    },
+    "prefill_b64_q64": {
+      "triton_ms": 0.15000100000861494,
+      "pytorch_ref_ms": 14.337635000003957,
+      "speedup": 95.58359610389604
+    },
+    "prefix32_s256_q36": {
+      "triton_ms": 0.24580100000548555,
+      "pytorch_ref_ms": 12.678710999978193,
+      "speedup": 51.581201865310724
+    }
+  }
+}

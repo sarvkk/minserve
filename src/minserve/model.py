@@ -11,7 +11,12 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from minserve.config import ModelConfig
-from minserve.kernels.paged_ops import fused_rope_and_kv_write, paged_decode_attention
+from minserve.kernels.fused_ops import fused_add_rms_norm, fused_silu_mul, rms_norm
+from minserve.kernels.paged_ops import (
+    fused_rope_and_kv_write,
+    paged_decode_attention,
+    paged_prefill_attention,
+)
 from minserve.kv_cache import ContiguousKVCache, PagedKVCache, SlotKVCache
 
 
@@ -39,6 +44,12 @@ class PagedBatchMetadata:
     sample_indices: tuple[int, ...]
     use_triton: bool = True
     sample_all_tokens: bool = False
+    prefill_q_starts: torch.Tensor | None = None
+    prefill_kv_lens: torch.Tensor | None = None
+    prefill_start_pos_tensor: torch.Tensor | None = None
+    prefill_block_tables_tensor: torch.Tensor | None = None
+    prefill_max_q_len: int = 0
+    sample_indices_tensor: torch.Tensor | None = None
 
 
 class RMSNorm(nn.Module):
@@ -47,39 +58,70 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        input_dtype = x.dtype
-        x_f32 = x.to(torch.float32)
-        inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_f32 * inv_rms).to(input_dtype) * self.weight
+    def forward(self, x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
+        return rms_norm(x, self.weight, self.eps, use_triton=use_triton)
 
 
 class RotaryEmbedding(nn.Module):
-    def __init__(self, head_dim: int, rope_theta: float = 1_000_000.0) -> None:
+    def __init__(
+        self,
+        head_dim: int,
+        rope_theta: float = 1_000_000.0,
+        max_position_embeddings: int = 32_768,
+    ) -> None:
         super().__init__()
-        inv_freq = 1.0 / (
-            rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
-        )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.head_dim = head_dim
+        self.rope_theta = rope_theta
+        self._build_cache(max_position_embeddings, device=torch.device("cpu"), dtype=torch.float32)
+
+    def _build_cache(self, max_pos: int, device: torch.device, dtype: torch.dtype) -> None:
+        dim_idx = torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device)
+        inv_freq = 1.0 / (self.rope_theta ** (dim_idx / self.head_dim))
+        positions = torch.arange(max_pos, dtype=torch.float32, device=device)
+        freqs = positions.unsqueeze(-1) * inv_freq.view(1, -1)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        self.register_buffer("cos_cache", emb.cos().to(dtype), persistent=False)
+        self.register_buffer("sin_cache", emb.sin().to(dtype), persistent=False)
+
+    def ensure_cache(self, max_pos: int) -> None:
+        """Grow cos/sin cache if max_pos exceeds current length, keeping device and dtype."""
+        cos_cache: torch.Tensor = self.cos_cache  # type: ignore[assignment]
+        if max_pos > cos_cache.shape[0]:
+            self._build_cache(max_pos, device=cos_cache.device, dtype=cos_cache.dtype)
+
+    def _ensure_cache(self, max_pos: int, device: torch.device, dtype: torch.dtype) -> None:
+        cos_cache: torch.Tensor = self.cos_cache  # type: ignore[assignment]
+        if max_pos > cos_cache.shape[0] or cos_cache.device != device:
+            new_len = max(max_pos, int(cos_cache.shape[0]))
+            self._build_cache(new_len, device=device, dtype=dtype)
 
     def forward(
         self, position_ids: torch.Tensor, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # position_ids: (B, S)
-        # inv_freq: (D/2,)
-        inv_freq: torch.Tensor = self.inv_freq  # type: ignore[assignment]
-        freqs = position_ids.to(torch.float32).unsqueeze(-1) * inv_freq.view(1, 1, -1)
-        emb = torch.cat((freqs, freqs), dim=-1)  # (B, S, D)
-        return emb.cos().to(dtype), emb.sin().to(dtype)
+        max_pos = int(position_ids.max().item()) + 1 if position_ids.numel() > 0 else 0
+        self._ensure_cache(max_pos, position_ids.device, dtype)
+        cos_cache: torch.Tensor = self.cos_cache  # type: ignore[assignment]
+        sin_cache: torch.Tensor = self.sin_cache  # type: ignore[assignment]
+        cos = F.embedding(position_ids, cos_cache)
+        sin = F.embedding(position_ids, sin_cache)
+        if cos.dtype != dtype:
+            cos = cos.to(dtype)
+            sin = sin.to(dtype)
+        return cos, sin
 
     def forward_1d(
         self, position_ids: torch.Tensor, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # position_ids: (T,)
-        inv_freq: torch.Tensor = self.inv_freq  # type: ignore[assignment]
-        freqs = position_ids.to(torch.float32).unsqueeze(-1) * inv_freq.view(1, -1)
-        emb = torch.cat((freqs, freqs), dim=-1)  # (T, D)
-        return emb.cos().to(dtype), emb.sin().to(dtype)
+        # position_ids: (T,); zero host sync so CUDA Graph capture stays valid
+        cos_cache: torch.Tensor = self.cos_cache  # type: ignore[assignment]
+        sin_cache: torch.Tensor = self.sin_cache  # type: ignore[assignment]
+        cos = cos_cache.index_select(0, position_ids)
+        sin = sin_cache.index_select(0, position_ids)
+        if cos.dtype != dtype:
+            cos = cos.to(dtype)
+            sin = sin.to(dtype)
+        return cos, sin
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -135,24 +177,16 @@ class QwenAttention(nn.Module):
         self.num_kv_heads = config.num_key_value_heads
         self.num_kv_groups = config.num_kv_groups
         self.head_dim = config.resolved_head_dim
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
 
-        self.q_proj = nn.Linear(
+        self.qkv_proj = nn.Linear(
             config.hidden_size,
-            self.num_heads * self.head_dim,
-            bias=config.attention_bias,
-        )
-        self.k_proj = nn.Linear(
-            config.hidden_size,
-            self.num_kv_heads * self.head_dim,
-            bias=config.attention_bias,
-        )
-        self.v_proj = nn.Linear(
-            config.hidden_size,
-            self.num_kv_heads * self.head_dim,
+            self.q_size + 2 * self.kv_size,
             bias=config.attention_bias,
         )
         self.o_proj = nn.Linear(
-            self.num_heads * self.head_dim,
+            self.q_size,
             config.hidden_size,
             bias=False,
         )
@@ -170,9 +204,10 @@ class QwenAttention(nn.Module):
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
 
-        q = self.q_proj(x).view(bsz, seq_len, self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        q, k, v = self.qkv_proj(x).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q = q.view(bsz, seq_len, self.num_heads, self.head_dim)
+        k = k.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        v = v.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
 
         if self.q_norm is not None:
             q = self.q_norm(q)
@@ -221,9 +256,10 @@ class QwenAttention(nn.Module):
         x: (total_tokens, hidden_size); cos, sin: (total_tokens, head_dim)
         """
         total_tokens = x.shape[0]
-        q = self.q_proj(x).view(total_tokens, self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(total_tokens, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(total_tokens, self.num_kv_heads, self.head_dim)
+        q, k, v = self.qkv_proj(x).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q = q.view(total_tokens, self.num_heads, self.head_dim)
+        k = k.view(total_tokens, self.num_kv_heads, self.head_dim)
+        v = v.view(total_tokens, self.num_kv_heads, self.head_dim)
 
         if self.q_norm is not None:
             q = self.q_norm(q)
@@ -233,7 +269,7 @@ class QwenAttention(nn.Module):
         q, k = apply_rope_1d(q, k, cos, sin)
 
         attn_packed = torch.empty(
-            (total_tokens, self.num_heads * self.head_dim), dtype=q.dtype, device=q.device
+            (total_tokens, self.q_size), dtype=q.dtype, device=q.device
         )
         use_gqa = self.num_kv_heads != self.num_heads
 
@@ -272,6 +308,55 @@ class QwenAttention(nn.Module):
 
         return self.o_proj(attn_packed)
 
+    def _run_prefill_attention(
+        self,
+        q_prefill: torch.Tensor,
+        kv_cache: PagedKVCache,
+        meta: PagedBatchMetadata,
+        scale: float,
+    ) -> torch.Tensor:
+        if (
+            meta.prefill_q_starts is not None
+            and meta.prefill_kv_lens is not None
+            and meta.prefill_start_pos_tensor is not None
+            and meta.prefill_block_tables_tensor is not None
+        ):
+            q_starts = meta.prefill_q_starts
+            kv_lens = meta.prefill_kv_lens
+            start_positions = meta.prefill_start_pos_tensor
+            block_tables_t = meta.prefill_block_tables_tensor
+            max_q_len = meta.prefill_max_q_len
+        else:
+            q_starts_list = [0]
+            kv_lens_list: list[int] = []
+            for ql, sp in zip(
+                meta.prefill_query_lens, meta.prefill_start_positions, strict=True
+            ):
+                q_starts_list.append(q_starts_list[-1] + ql)
+                kv_lens_list.append(sp + ql)
+            max_blks = max(len(bt) for bt in meta.prefill_block_tables)
+            padded_bt = [list(bt) + [0] * (max_blks - len(bt)) for bt in meta.prefill_block_tables]
+            q_starts = torch.tensor(q_starts_list, dtype=torch.int32, device=q_prefill.device)
+            kv_lens = torch.tensor(kv_lens_list, dtype=torch.int32, device=q_prefill.device)
+            start_positions = torch.tensor(
+                list(meta.prefill_start_positions), dtype=torch.int32, device=q_prefill.device
+            )
+            block_tables_t = torch.tensor(padded_bt, dtype=torch.int32, device=q_prefill.device)
+            max_q_len = max(meta.prefill_query_lens)
+
+        return paged_prefill_attention(
+            q=q_prefill,
+            k_cache=kv_cache.k_cache[self.layer_idx],
+            v_cache=kv_cache.v_cache[self.layer_idx],
+            q_starts=q_starts,
+            kv_lens=kv_lens,
+            start_positions=start_positions,
+            block_tables=block_tables_t,
+            max_q_len=max_q_len,
+            scale=scale,
+            use_triton=meta.use_triton,
+        )
+
     def forward_paged(
         self,
         x: torch.Tensor,
@@ -280,16 +365,17 @@ class QwenAttention(nn.Module):
         kv_cache: PagedKVCache,
         meta: PagedBatchMetadata,
     ) -> torch.Tensor:
-        """Packed paged attention: fused RoPE+KV write, batched paged decode, chunked prefill."""
+        """Packed paged attention: fused RoPE+KV write, batched paged decode & prefill."""
         total_tokens = x.shape[0]
-        q = self.q_proj(x).view(total_tokens, self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(total_tokens, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(total_tokens, self.num_kv_heads, self.head_dim)
+        q, k, v = self.qkv_proj(x).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q = q.view(total_tokens, self.num_heads, self.head_dim)
+        k = k.view(total_tokens, self.num_kv_heads, self.head_dim)
+        v = v.view(total_tokens, self.num_kv_heads, self.head_dim)
 
         if self.q_norm is not None:
-            q = self.q_norm(q)
+            q = self.q_norm(q, use_triton=meta.use_triton)
         if self.k_norm is not None:
-            k = self.k_norm(k)
+            k = self.k_norm(k, use_triton=meta.use_triton)
 
         q = fused_rope_and_kv_write(
             q=q,
@@ -303,64 +389,57 @@ class QwenAttention(nn.Module):
             use_triton=meta.use_triton,
         )
 
-        attn_packed = torch.empty(
-            (total_tokens, self.num_heads * self.head_dim), dtype=q.dtype, device=q.device
-        )
-        use_gqa = self.num_kv_heads != self.num_heads
-
+        scale = 1.0 / math.sqrt(self.head_dim)
         n_dec = meta.num_decode_seqs
-        if n_dec > 0:
+        has_prefill = bool(meta.prefill_query_lens)
+
+        if n_dec > 0 and not has_prefill:
             assert meta.decode_block_tables is not None and meta.decode_context_lens is not None
             dec_out = paged_decode_attention(
-                q=q[:n_dec],
+                q=q,
                 k_cache=kv_cache.k_cache[self.layer_idx],
                 v_cache=kv_cache.v_cache[self.layer_idx],
                 block_tables=meta.decode_block_tables,
                 context_lens=meta.decode_context_lens,
-                scale=1.0 / math.sqrt(self.head_dim),
+                scale=scale,
                 use_triton=meta.use_triton,
             )
-            attn_packed[:n_dec] = dec_out.reshape(n_dec, -1)
+            return self.o_proj(dec_out.reshape(total_tokens, -1))
 
-        offset = n_dec
-        for block_ids, q_len, start_pos in zip(
-            meta.prefill_block_tables,
-            meta.prefill_query_lens,
-            meta.prefill_start_positions,
-            strict=True,
-        ):
-            end = offset + q_len
-            kv_len = start_pos + q_len
-            q_i = q[offset:end].transpose(0, 1).unsqueeze(0)
-            k_full, v_full = kv_cache.gather_sequence_kv(self.layer_idx, block_ids, kv_len)
-            k_i = k_full.unsqueeze(0)
-            v_i = v_full.unsqueeze(0)
+        if n_dec == 0 and has_prefill:
+            prefill_out = self._run_prefill_attention(q, kv_cache, meta, scale)
+            return self.o_proj(prefill_out.reshape(total_tokens, -1))
 
-            if start_pos == 0 and kv_len == q_len:
-                out_i = F.scaled_dot_product_attention(
-                    q_i, k_i, v_i, is_causal=True, enable_gqa=use_gqa
-                )
-            else:
-                mask = _build_chunked_causal_mask(q_len, kv_len, start_pos, q.device)
-                out_i = F.scaled_dot_product_attention(
-                    q_i, k_i, v_i, attn_mask=mask, is_causal=False, enable_gqa=use_gqa
-                )
+        if n_dec == 0 and not has_prefill:
+            return self.o_proj(x.new_empty((0, self.q_size)))
 
-            attn_packed[offset:end] = out_i[0].transpose(0, 1).contiguous().view(q_len, -1)
-            offset = end
-
+        assert meta.decode_block_tables is not None and meta.decode_context_lens is not None
+        attn_packed = torch.empty((total_tokens, self.q_size), dtype=q.dtype, device=q.device)
+        dec_out = paged_decode_attention(
+            q=q[:n_dec],
+            k_cache=kv_cache.k_cache[self.layer_idx],
+            v_cache=kv_cache.v_cache[self.layer_idx],
+            block_tables=meta.decode_block_tables,
+            context_lens=meta.decode_context_lens,
+            scale=scale,
+            use_triton=meta.use_triton,
+        )
+        attn_packed[:n_dec] = dec_out.reshape(n_dec, -1)
+        prefill_out = self._run_prefill_attention(q[n_dec:], kv_cache, meta, scale)
+        attn_packed[n_dec:] = prefill_out.reshape(total_tokens - n_dec, -1)
         return self.o_proj(attn_packed)
 
 
 class SwiGLUMLP(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
-        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.gate_up_proj = nn.Linear(
+            config.hidden_size, 2 * config.intermediate_size, bias=False
+        )
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+    def forward(self, x: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
+        return self.down_proj(fused_silu_mul(self.gate_up_proj(x), use_triton=use_triton))
 
 
 class QwenDecoderLayer(nn.Module):
@@ -373,57 +452,91 @@ class QwenDecoderLayer(nn.Module):
 
     def forward(
         self,
-        x: torch.Tensor,
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         kv_cache: ContiguousKVCache | None = None,
         start_pos: int = 0,
-    ) -> torch.Tensor:
-        x = x + self.self_attn(
-            self.input_layernorm(x),
-            cos=cos,
-            sin=sin,
-            kv_cache=kv_cache,
-            start_pos=start_pos,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden
+            normed = self.input_layernorm(hidden)
+        else:
+            normed, residual = fused_add_rms_norm(
+                hidden, residual, self.input_layernorm.weight, self.input_layernorm.eps
+            )
+        attn_out = self.self_attn(normed, cos=cos, sin=sin, kv_cache=kv_cache, start_pos=start_pos)
+        normed_mlp, residual = fused_add_rms_norm(
+            attn_out,
+            residual,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
         )
-        x = x + self.mlp(self.post_attention_layernorm(x))
-        return x
+        hidden = self.mlp(normed_mlp)
+        return hidden, residual
 
     def forward_batch(
         self,
-        x: torch.Tensor,
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         kv_cache: SlotKVCache,
         meta: BatchMetadata,
-    ) -> torch.Tensor:
-        x = x + self.self_attn.forward_batch(
-            self.input_layernorm(x),
-            cos=cos,
-            sin=sin,
-            kv_cache=kv_cache,
-            meta=meta,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden
+            normed = self.input_layernorm(hidden)
+        else:
+            normed, residual = fused_add_rms_norm(
+                hidden, residual, self.input_layernorm.weight, self.input_layernorm.eps
+            )
+        attn_out = self.self_attn.forward_batch(
+            normed, cos=cos, sin=sin, kv_cache=kv_cache, meta=meta
         )
-        x = x + self.mlp(self.post_attention_layernorm(x))
-        return x
+        normed_mlp, residual = fused_add_rms_norm(
+            attn_out,
+            residual,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )
+        hidden = self.mlp(normed_mlp)
+        return hidden, residual
 
     def forward_paged(
         self,
-        x: torch.Tensor,
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         kv_cache: PagedKVCache,
         meta: PagedBatchMetadata,
-    ) -> torch.Tensor:
-        x = x + self.self_attn.forward_paged(
-            self.input_layernorm(x),
-            cos=cos,
-            sin=sin,
-            kv_cache=kv_cache,
-            meta=meta,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        use_triton = meta.use_triton
+        if residual is None:
+            residual = hidden
+            normed = self.input_layernorm(hidden, use_triton=use_triton)
+        else:
+            normed, residual = fused_add_rms_norm(
+                hidden,
+                residual,
+                self.input_layernorm.weight,
+                self.input_layernorm.eps,
+                use_triton=use_triton,
+            )
+        attn_out = self.self_attn.forward_paged(
+            normed, cos=cos, sin=sin, kv_cache=kv_cache, meta=meta
         )
-        x = x + self.mlp(self.post_attention_layernorm(x))
-        return x
+        normed_mlp, residual = fused_add_rms_norm(
+            attn_out,
+            residual,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+            use_triton=use_triton,
+        )
+        hidden = self.mlp(normed_mlp, use_triton=use_triton)
+        return hidden, residual
 
 
 class QwenModel(nn.Module):
@@ -435,7 +548,11 @@ class QwenModel(nn.Module):
             [QwenDecoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.rotary_emb = RotaryEmbedding(config.resolved_head_dim, rope_theta=config.rope_theta)
+        self.rotary_emb = RotaryEmbedding(
+            config.resolved_head_dim,
+            rope_theta=config.rope_theta,
+            max_position_embeddings=config.max_position_embeddings,
+        )
 
     def forward(
         self,
@@ -454,11 +571,17 @@ class QwenModel(nn.Module):
 
         hidden = self.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(position_ids, dtype=hidden.dtype)
+        residual: torch.Tensor | None = None
 
         for layer in self.layers:
-            hidden = layer(hidden, cos=cos, sin=sin, kv_cache=kv_cache, start_pos=start_pos)
+            hidden, residual = layer(
+                hidden, residual, cos=cos, sin=sin, kv_cache=kv_cache, start_pos=start_pos
+            )
 
-        return self.norm(hidden)
+        if residual is None:
+            return self.norm(hidden)
+        hidden, _ = fused_add_rms_norm(hidden, residual, self.norm.weight, self.norm.eps)
+        return hidden
 
     def forward_batch(
         self,
@@ -469,11 +592,15 @@ class QwenModel(nn.Module):
     ) -> torch.Tensor:
         hidden = self.embed_tokens(input_ids)
         cos, sin = self.rotary_emb.forward_1d(position_ids, dtype=hidden.dtype)
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            hidden = layer.forward_batch(
-                hidden, cos=cos, sin=sin, kv_cache=kv_cache, meta=meta
+            hidden, residual = layer.forward_batch(
+                hidden, residual, cos=cos, sin=sin, kv_cache=kv_cache, meta=meta
             )
-        return self.norm(hidden)
+        if residual is None:
+            return self.norm(hidden)
+        hidden, _ = fused_add_rms_norm(hidden, residual, self.norm.weight, self.norm.eps)
+        return hidden
 
     def forward_paged(
         self,
@@ -484,11 +611,21 @@ class QwenModel(nn.Module):
     ) -> torch.Tensor:
         hidden = self.embed_tokens(input_ids)
         cos, sin = self.rotary_emb.forward_1d(position_ids, dtype=hidden.dtype)
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            hidden = layer.forward_paged(
-                hidden, cos=cos, sin=sin, kv_cache=kv_cache, meta=meta
+            hidden, residual = layer.forward_paged(
+                hidden, residual, cos=cos, sin=sin, kv_cache=kv_cache, meta=meta
             )
-        return self.norm(hidden)
+        if residual is None:
+            return self.norm(hidden, use_triton=meta.use_triton)
+        hidden, _ = fused_add_rms_norm(
+            hidden,
+            residual,
+            self.norm.weight,
+            self.norm.eps,
+            use_triton=meta.use_triton,
+        )
+        return hidden
 
 
 class QwenForCausalLM(nn.Module):
@@ -553,14 +690,43 @@ class QwenForCausalLM(nn.Module):
         )
         if meta.sample_all_tokens:
             return self.lm_head(hidden)
+        if meta.sample_indices_tensor is not None:
+            if meta.sample_indices_tensor.numel() == 0:
+                return hidden.new_empty((0, self.config.vocab_size))
+            return self.lm_head(hidden.index_select(0, meta.sample_indices_tensor))
         if not meta.sample_indices:
             return hidden.new_empty((0, self.config.vocab_size))
         idx = torch.tensor(meta.sample_indices, dtype=torch.long, device=hidden.device)
         return self.lm_head(hidden.index_select(0, idx))
 
+    def _pack_state_dict(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        packed = dict(state_dict)
+        for i in range(self.config.num_hidden_layers):
+            attn_prefix = f"model.layers.{i}.self_attn"
+            for suffix in ("weight", "bias"):
+                q_key = f"{attn_prefix}.q_proj.{suffix}"
+                k_key = f"{attn_prefix}.k_proj.{suffix}"
+                v_key = f"{attn_prefix}.v_proj.{suffix}"
+                if q_key in packed and k_key in packed and v_key in packed:
+                    packed[f"{attn_prefix}.qkv_proj.{suffix}"] = torch.cat(
+                        [packed.pop(q_key), packed.pop(k_key), packed.pop(v_key)],
+                        dim=0,
+                    )
+
+            mlp_prefix = f"model.layers.{i}.mlp"
+            gate_key = f"{mlp_prefix}.gate_proj.weight"
+            up_key = f"{mlp_prefix}.up_proj.weight"
+            if gate_key in packed and up_key in packed:
+                packed[f"{mlp_prefix}.gate_up_proj.weight"] = torch.cat(
+                    [packed.pop(gate_key), packed.pop(up_key)],
+                    dim=0,
+                )
+        return packed
+
     def load_hf_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
-        """Load a HuggingFace-formatted state dict with strict key checking."""
-        missing, unexpected = self.load_state_dict(state_dict, strict=False)
+        """Load a HuggingFace or already-packed state dict with strict key checking."""
+        packed = self._pack_state_dict(state_dict)
+        missing, unexpected = self.load_state_dict(packed, strict=False)
         if self.config.tie_word_embeddings:
             missing = [k for k in missing if k != "lm_head.weight"]
             self.lm_head.weight = self.model.embed_tokens.weight

@@ -18,7 +18,7 @@ uv sync --extra cpu --extra dev --extra server
 uv run pytest -v
 ```
 
-The test run reports `31 passed` across `7` test files.
+The test run reports `50 passed` across `8` test files.
 
 3. Run the linter.
 
@@ -92,7 +92,7 @@ uv run python -m benchmarks.bench_m5_speculative --max-new-tokens 32 --k-values 
 2. Package the local source tree without `.venv` or caches.
 
 ```bash
-tar -czf /tmp/minserve.tar.gz pyproject.toml README.md src benchmarks
+tar -czf /tmp/minserve.tar.gz pyproject.toml LICENSE README.md src benchmarks
 ```
 
 3. Allocate an `L4` (or `A100`) session, install the package with `--no-deps` on top of Colab's preinstalled CUDA PyTorch and Triton, run the script, download the output JSON, and stop the session on exit.
@@ -165,4 +165,5 @@ colab sessions && colab usage
 | [bench_m3_paged.py](../benchmarks/bench_m3_paged.py) | `uv run python -m benchmarks.bench_m3_paged --num-requests 8` | `--model Qwen/Qwen2.5-3B-Instruct --num-requests 16 --prefix-len 256` |
 | [bench_m4_cudagraph_vllm.py](../benchmarks/bench_m4_cudagraph_vllm.py) | `uv run python -m benchmarks.bench_m4_cudagraph_vllm --batches 1 2 4 --decode-steps 16` | `--model Qwen/Qwen2.5-3B-Instruct --batches 1 2 4 8 16` |
 | [bench_m5_speculative.py](../benchmarks/bench_m5_speculative.py) | `uv run python -m benchmarks.bench_m5_speculative --max-new-tokens 32 --k-values 2 4` | `--target-model Qwen/Qwen2.5-3B-Instruct --draft-model Qwen/Qwen2.5-0.5B-Instruct` |
+| [bench_m6_fusion.py](../benchmarks/bench_m6_fusion.py) | `uv run python -m benchmarks.bench_m6_fusion --device cpu` | `--output /content/m6_kernels.json` |
 | [bench_vllm_comparison.py](../benchmarks/bench_vllm_comparison.py) | `uv run python -m benchmarks.bench_vllm_comparison --runner make-workload --workload /tmp/w.json --output /tmp/o.json --batches 1 2 4 --prompt-len 16 --decode-tokens 16 --prefix-requests 4 --prefix-len 32 --prefix-output-len 16 --vocab-size 256` | Run `--runner make-workload`, `--runner minserve`, `--runner vllm` (in a Python 3.12 `uv` venv), and `--runner merge`. Pass `--batches 1 4 8 16 32 64` on A100-80GB |

@@ -63,6 +63,18 @@ The shared-prefix burst runs `32` requests with prefix caching enabled on both e
 
 On L4, `minserve` reached `677.3 tok/s` eager (`3.024 s`, `88.2%` prefix hit rate) and `730.8 tok/s` with CUDA Graphs (`2.802 s`, `88.2%` hit rate, `63` replays). `vLLM 0.35.0` reached `1000.6 tok/s` (`2.047 s`), so `minserve` achieved `73.0%` of `vLLM`.
 
+On NVIDIA L4 after M6 operator fusion, Split-K decode, batched Triton prefill, and batched sampling ([l4_m6_minserve.json](results/l4_m6_minserve.json), compared against the same `vLLM 0.35.0` reference):
+
+| Batch size | `minserve` M6 eager (`tok/s`) | `minserve` M6 graph (`tok/s`) | `vLLM 0.35.0` (`tok/s`) | Share of `vLLM` | `minserve` HBM ceiling (%) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 35.7 | 39.4 | 39.1 | 100.8% | 81.2% |
+| 4 | 139.4 | 152.9 | 151.0 | 101.3% | 79.1% |
+| 8 | 273.2 | 299.7 | 296.7 | 101.0% | 78.4% |
+| 16 | 535.3 | 576.5 | 572.4 | 100.7% | 77.3% |
+| 32 | 1006.6 | 1034.2 | 1019.2 | 101.5% | 72.0% |
+
+On the L4 shared-prefix burst, M6 reached `768.4 tok/s` eager (`2.665 s`, `88.2%` hit rate) and `992.8 tok/s` with CUDA Graphs (`2.063 s`, `87.9%` hit rate, `63` replays), which is `99.2%` of `vLLM 0.35.0` (`1000.6 tok/s`).
+
 On NVIDIA A100-80GB ([a100_vllm_comparison.json](results/a100_vllm_comparison.json)):
 
 | Batch size | `minserve` eager (`tok/s`) | `minserve` graph (`tok/s`) | `vLLM 0.35.0` (`tok/s`) | Share of `vLLM` | `minserve` HBM ceiling (%) |
@@ -100,28 +112,31 @@ In [m4_l4_cudagraph.json](results/m4_l4_cudagraph.json) (`max_num_seqs=16`, `chu
 
 Across `42` test cases covering `fused_rope_and_kv_write` (`T = 1, 16, 128`) and `paged_decode_attention` (`Qwen2.5-3B` and `Qwen3-4B` GQA shapes, `B = 1, 8, 32`, context `64` to `2048`), Triton matched the PyTorch references with `max_diff` `2.26e-6` in `float32` and `3.91e-3` in `bfloat16` ([m3_l4_paged.json](results/m3_l4_paged.json)). At `B=16` and `ctx=1024` in `bfloat16`, `paged_decode_attention` finished in `0.169 ms` compared with `3.318 ms` for the PyTorch gather and SDPA reference (`19.65x` speedup).
 
+The M6 suite in [bench_m6_fusion.py](benchmarks/bench_m6_fusion.py) adds `rms_norm`, `fused_add_rms_norm`, `fused_silu_mul`, GQA head-grouped Split-K `paged_decode_attention`, and batched `paged_prefill_attention` ([l4_m6_kernels.json](results/l4_m6_kernels.json)). All `126` CUDA checks passed with `max_diff` `3.22e-6` in `float32` and `0.0625` in `bfloat16` (1 ULP in `bfloat16` for `|y|` in `[8, 16)` on `fused_silu_mul`). On L4 in `bfloat16`, `paged_decode_attention` ran in `0.154 ms` at `B=1`, `ctx=2048` (`1.92x`) and `0.149 ms` at `B=16`, `ctx=1024` (`23.40x`). Batched `paged_prefill_attention` ran in `0.150 ms` at `B=64`, `q_len=64` (`95.58x`) and `0.246 ms` on `Prefix32` (`51.58x`).
+
 ## Repository layout
 
-Source files in `src/minserve/` total `4,559` lines across `15` Python files (`wc -l src/minserve/*.py src/minserve/kernels/*.py`). The suite in `tests/` contains `31` CPU unit, parity, and statistical tests (`uv run pytest -v`).
+Source files in `src/minserve/` total `5,743` lines across `16` Python files (`wc -l src/minserve/*.py src/minserve/kernels/*.py`). The suite in `tests/` contains `50` CPU unit, parity, and statistical tests across `8` files (`uv run pytest -v`).
 
 | Path | Role and key symbols |
 | :--- | :--- |
 | [src/minserve/config.py](src/minserve/config.py) | `ModelConfig`, `PRESET_CONFIGS` for Qwen2, Qwen2.5, and Qwen3 |
-| [src/minserve/model.py](src/minserve/model.py) | `QwenForCausalLM`, `safetensors` loader, `forward`, `forward_batch`, `forward_paged` |
+| [src/minserve/model.py](src/minserve/model.py) | `QwenForCausalLM`, packed `qkv_proj` and `gate_up_proj`, static RoPE cache, `safetensors` loader |
 | [src/minserve/kv_cache.py](src/minserve/kv_cache.py) | `ContiguousKVCache`, `SlotKVCache`, `PagedKVCache` |
 | [src/minserve/block_manager.py](src/minserve/block_manager.py) | `BlockManager`, `RadixNode` with LRU leaf eviction and prefix dedup |
 | [src/minserve/sequence.py](src/minserve/sequence.py) | `Sequence`, `SequenceStatus`, TTFT and TPOT metrics |
 | [src/minserve/scheduler.py](src/minserve/scheduler.py) | `Scheduler`, `PagedScheduler` with chunked prefill and LIFO preemption |
-| [src/minserve/kernels/paged_ops.py](src/minserve/kernels/paged_ops.py) | `fused_rope_and_kv_write`, `paged_decode_attention` in Triton and PyTorch |
-| [src/minserve/cudagraph.py](src/minserve/cudagraph.py) | `CUDAGraphRunner` with bucket padding and `slot_mapping = -1` guard |
+| [src/minserve/kernels/fused_ops.py](src/minserve/kernels/fused_ops.py) | `rms_norm`, `fused_add_rms_norm`, `fused_silu_mul` in Triton and PyTorch |
+| [src/minserve/kernels/paged_ops.py](src/minserve/kernels/paged_ops.py) | `fused_rope_and_kv_write`, Split-K `paged_decode_attention`, `paged_prefill_attention` in Triton and PyTorch |
+| [src/minserve/cudagraph.py](src/minserve/cudagraph.py) | `CUDAGraphRunner` with bucket padding, pinned host staging, `replay_from_lists`, and `slot_mapping = -1` guard |
 | [src/minserve/engine.py](src/minserve/engine.py) | `MinimalEngine`, `ContinuousEngine`, `PagedEngine` |
-| [src/minserve/sampler.py](src/minserve/sampler.py) | `SamplingParams`, `logits_to_probs`, `sample_next_token` |
+| [src/minserve/sampler.py](src/minserve/sampler.py) | `SamplingParams`, `logits_to_probs`, `sample_next_token`, `sample_batch` |
 | [src/minserve/server.py](src/minserve/server.py) | `AsyncPagedEngine`, `create_app`, OpenAI `/v1/completions` and `/v1/chat/completions` SSE server |
 | [src/minserve/speculative.py](src/minserve/speculative.py) | `SpeculativeEngine`, `NeuralDraftProposer`, `NgramDraftProposer`, `verify_draft_tokens` |
 | [src/minserve/roofline.py](src/minserve/roofline.py) | `HARDWARE_SPECS`, `decode_step_analysis`, `prefill_analysis`, `crossover_batch_size` |
-| [benchmarks/](benchmarks/) | `roofline_report.py`, milestone scripts `bench_m1_baseline.py` through `bench_m5_speculative.py`, and `bench_vllm_comparison.py` |
-| [tests/](tests/) | `31` tests across parity, KV cache, continuous batching, paged Radix, CUDA Graphs, HTTP SSE, and speculative TVD |
+| [benchmarks/](benchmarks/) | `roofline_report.py`, `bench_m1_baseline.py` through `bench_m6_fusion.py`, and `bench_vllm_comparison.py` |
+| [tests/](tests/) | `50` tests across parity, KV cache, continuous batching, paged Radix, CUDA Graphs, HTTP SSE, speculative TVD, and fused ops |
 
 ## Supported models and scope
 
-`minserve` loads single-file and sharded HuggingFace `safetensors` checkpoints for `Qwen2`, `Qwen2.5`, and `Qwen3` architectures, supporting GQA, optional QK-Norm, and tied or untied embeddings on CPU (`float32`) or one CUDA GPU (`float32`, `float16`, `bfloat16`). Multi-GPU tensor parallelism, quantized weights (`INT4` or `FP8`), quantized KV caches, and split-K FlashDecoding are not implemented.
+`minserve` loads single-file and sharded HuggingFace `safetensors` checkpoints for `Qwen2`, `Qwen2.5`, and `Qwen3` architectures, supporting GQA, optional QK-Norm, and tied or untied embeddings on CPU (`float32`) or one CUDA GPU (`float32`, `float16`, `bfloat16`). Multi-GPU tensor parallelism, quantized weights (`INT4` or `FP8`), and quantized KV caches are not implemented.
