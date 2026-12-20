@@ -5,122 +5,122 @@
     "compute_capability": "sm_89",
     "supports_fp8_triton": true,
     "fp8_guard_verified": false,
-    "num_checks": 166,
+    "num_checks": 180,
     "all_passed": true,
     "max_diff_f32": 8.344650268554688e-06,
     "max_diff_bf16": 0.03125,
     "max_kv_ulp_diff": 1,
     "linear_bench": {
       "qkv_proj_m1": {
-        "w4a16_ms": 0.043007999658584595,
-        "bf16_ms": 0.06451199948787689,
-        "speedup": 1.5
+        "w4a16_ms": 0.027648000046610832,
+        "bf16_ms": 0.06656000018119812,
+        "speedup": 2.407407409902592
       },
       "qkv_proj_m4": {
-        "w4a16_ms": 0.030719999223947525,
+        "w4a16_ms": 0.02252800017595291,
         "bf16_ms": 0.06451199948787689,
-        "speedup": 2.100000036379789
+        "speedup": 2.8636363185374534
       },
       "qkv_proj_m16": {
-        "w4a16_ms": 0.03379200026392937,
+        "w4a16_ms": 0.023552000522613525,
         "bf16_ms": 0.06451199948787689,
-        "speedup": 1.9090908790249688
+        "speedup": 2.7391303522575714
       },
       "qkv_proj_m64": {
-        "w4a16_ms": 0.043007999658584595,
+        "w4a16_ms": 0.03276799991726875,
         "bf16_ms": 0.06860800087451935,
-        "speedup": 1.5952381282356356
+        "speedup": 2.093750031974423
       },
       "qkv_proj_m512": {
-        "w4a16_ms": 0.1525759994983673,
+        "w4a16_ms": 0.15462400019168854,
         "bf16_ms": 0.13516800105571747,
-        "speedup": 0.8859060501003887
+        "speedup": 0.8741721911743887
       },
       "o_proj_m1": {
-        "w4a16_ms": 0.028672000393271446,
-        "bf16_ms": 0.05427199974656105,
-        "speedup": 1.8928571080550503
+        "w4a16_ms": 0.020479999482631683,
+        "bf16_ms": 0.053247999399900436,
+        "speedup": 2.600000036379789
       },
       "o_proj_m4": {
-        "w4a16_ms": 0.027648000046610832,
+        "w4a16_ms": 0.021503999829292297,
         "bf16_ms": 0.053247999399900436,
-        "speedup": 1.9259259009740823
+        "speedup": 2.476190467941091
       },
       "o_proj_m16": {
-        "w4a16_ms": 0.02969600073993206,
+        "w4a16_ms": 0.021503999829292297,
         "bf16_ms": 0.053247999399900436,
-        "speedup": 1.7931033833892025
+        "speedup": 2.476190467941091
       },
       "o_proj_m64": {
-        "w4a16_ms": 0.04095999896526337,
-        "bf16_ms": 0.055296000093221664,
-        "speedup": 1.350000036379789
+        "w4a16_ms": 0.027648000046610832,
+        "bf16_ms": 0.05632000043988228,
+        "speedup": 2.037037049512959
       },
       "o_proj_m512": {
         "w4a16_ms": 0.13516800105571747,
-        "bf16_ms": 0.11673600226640701,
-        "speedup": 0.8636363736583438
+        "bf16_ms": 0.1157120019197464,
+        "speedup": 0.8560606135770912
       },
       "gate_up_proj_m1": {
-        "w4a16_ms": 0.14643199741840363,
+        "w4a16_ms": 0.13516800105571747,
         "bf16_ms": 0.4177919924259186,
-        "speedup": 2.853146851723613
+        "speedup": 3.09090901073325
       },
       "gate_up_proj_m4": {
-        "w4a16_ms": 0.14745600521564484,
-        "bf16_ms": 0.4997119903564453,
-        "speedup": 3.3888887036214563
+        "w4a16_ms": 0.13516800105571747,
+        "bf16_ms": 0.5007359981536865,
+        "speedup": 3.704545411952039
       },
       "gate_up_proj_m16": {
-        "w4a16_ms": 0.14847999811172485,
+        "w4a16_ms": 0.14233599603176117,
         "bf16_ms": 0.5007359981536865,
-        "speedup": 3.3724138235569217
+        "speedup": 3.5179856966185223
       },
       "gate_up_proj_m64": {
-        "w4a16_ms": 0.1454080045223236,
-        "bf16_ms": 0.5427200198173523,
-        "speedup": 3.7323943864041667
+        "w4a16_ms": 0.14131200313568115,
+        "bf16_ms": 0.5416960120201111,
+        "speedup": 3.8333333333333335
       },
       "gate_up_proj_m512": {
-        "w4a16_ms": 1.1458560228347778,
-        "bf16_ms": 0.7167999744415283,
-        "speedup": 0.6255584996343685
+        "w4a16_ms": 1.1530239582061768,
+        "bf16_ms": 0.7127040028572083,
+        "speedup": 0.6181172540126585
       },
       "down_proj_m1": {
-        "w4a16_ms": 0.09625600278377533,
+        "w4a16_ms": 0.07680000364780426,
         "bf16_ms": 0.23756800591945648,
-        "speedup": 2.468085096501642
+        "speedup": 3.0933332634841437
       },
       "down_proj_m4": {
-        "w4a16_ms": 0.08806400001049042,
+        "w4a16_ms": 0.07475200295448303,
         "bf16_ms": 0.25702399015426636,
-        "speedup": 2.9186045390130926
+        "speedup": 3.4383558967746977
       },
       "down_proj_m16": {
-        "w4a16_ms": 0.09318400174379349,
+        "w4a16_ms": 0.07782399654388428,
         "bf16_ms": 0.2590720057487488,
-        "speedup": 2.78021978988474
+        "speedup": 3.328947590126142
       },
       "down_proj_m64": {
-        "w4a16_ms": 0.09318400174379349,
-        "bf16_ms": 0.2662400007247925,
-        "speedup": 2.857142811453956
+        "w4a16_ms": 0.09011200070381165,
+        "bf16_ms": 0.26521599292755127,
+        "speedup": 2.9431817167092698
       },
       "down_proj_m512": {
-        "w4a16_ms": 0.6133760213851929,
-        "bf16_ms": 0.43219199776649475,
-        "speedup": 0.7046118248810436
+        "w4a16_ms": 0.6195200085639954,
+        "bf16_ms": 0.43007999658584595,
+        "speedup": 0.6942148609255441
       }
     },
     "kv_bench": {
       "decode_b1_ctx2048": {
-        "auto_ms": 0.02457600086927414,
-        "int8_ms": 0.01945599913597107,
+        "auto_ms": 0.025599999353289604,
+        "int8_ms": 0.020479999482631683,
         "fp8_ms": 0.020479999482631683
       },
       "decode_b16_ctx2048": {
         "auto_ms": 0.187391996383667,
-        "int8_ms": 0.13312000036239624,
+        "int8_ms": 0.13414399325847626,
         "fp8_ms": 0.13414399325847626
       }
     }
@@ -140,57 +140,57 @@
         "kv_gb": 0.698351616,
         "benchmarks": {
           "b1": {
-            "e2e_s": 3.24116953500004,
-            "prefill_time_s": 0.029947809000020698,
-            "decode_time_s": 3.203265098000145,
-            "e2e_tok_s": 39.49191753710545,
-            "decode_tok_s": 39.64704640876846,
-            "tpot_ms": 25.222559826772795,
+            "e2e_s": 3.241696460999947,
+            "prefill_time_s": 0.02998627299996315,
+            "decode_time_s": 3.2027597780001997,
+            "e2e_tok_s": 39.48549826917373,
+            "decode_tok_s": 39.65330177816167,
+            "tpot_ms": 25.21858092913543,
             "speedup_vs_bf16": 1.0
           },
           "b4": {
-            "e2e_s": 3.3296822329999713,
-            "prefill_time_s": 0.036491941999997835,
-            "decode_time_s": 3.2829240039997103,
-            "e2e_tok_s": 153.76842718672862,
-            "decode_tok_s": 154.74010345079094,
-            "tpot_ms": 25.84979530708433,
+            "e2e_s": 3.3271126089999825,
+            "prefill_time_s": 0.03625849100001233,
+            "decode_time_s": 3.2798830610001914,
+            "e2e_tok_s": 153.88718693049884,
+            "decode_tok_s": 154.8835707103188,
+            "tpot_ms": 25.825850874017256,
             "speedup_vs_bf16": 1.0
           },
           "b8": {
-            "e2e_s": 3.39110512000002,
-            "prefill_time_s": 0.05878300900002387,
-            "decode_time_s": 3.319953733000091,
-            "e2e_tok_s": 301.96645747153775,
-            "decode_tok_s": 306.02836114884263,
-            "tpot_ms": 26.141367976378667,
+            "e2e_s": 3.378555301000006,
+            "prefill_time_s": 0.054464027999983955,
+            "decode_time_s": 3.312236387999974,
+            "e2e_tok_s": 303.0881275487514,
+            "decode_tok_s": 306.74139191300014,
+            "tpot_ms": 26.080601480314755,
             "speedup_vs_bf16": 1.0
           },
           "b16": {
-            "e2e_s": 3.521919897000032,
-            "prefill_time_s": 0.12703207999999222,
-            "decode_time_s": 3.3787630859999354,
-            "e2e_tok_s": 581.5010164610741,
-            "decode_tok_s": 601.4035161031823,
-            "tpot_ms": 26.60443374803099,
+            "e2e_s": 3.5118236829999887,
+            "prefill_time_s": 0.11996833699993203,
+            "decode_time_s": 3.3747526790007214,
+            "e2e_tok_s": 583.1727856708593,
+            "decode_tok_s": 602.1181974738616,
+            "tpot_ms": 26.57285574016316,
             "speedup_vs_bf16": 1.0
           },
           "b32": {
-            "e2e_s": 3.933825275000004,
-            "prefill_time_s": 0.23635101000002123,
-            "decode_time_s": 3.673442378999596,
-            "e2e_tok_s": 1041.2257061925548,
-            "decode_tok_s": 1106.3192451944126,
-            "tpot_ms": 28.9247431417291,
+            "e2e_s": 3.9089267730000756,
+            "prefill_time_s": 0.2214639140000827,
+            "decode_time_s": 3.6624505540003156,
+            "e2e_tok_s": 1047.857951264804,
+            "decode_tok_s": 1109.6395541944155,
+            "tpot_ms": 28.83819333858516,
             "speedup_vs_bf16": 1.0
           },
           "long_b16_p1024": {
-            "e2e_s": 5.734751496999991,
-            "prefill_time_s": 2.0430603939998377,
-            "decode_time_s": 3.6633922420003273,
-            "e2e_tok_s": 357.1209669802373,
-            "decode_tok_s": 536.9340409275846,
-            "tpot_ms": 28.845608204726986,
+            "e2e_s": 5.622007101000008,
+            "prefill_time_s": 1.9344547800001237,
+            "decode_time_s": 3.6577010479995806,
+            "e2e_tok_s": 364.2827131320617,
+            "decode_tok_s": 537.7694825758831,
+            "tpot_ms": 28.800795653540003,
             "speedup_vs_bf16": 1.0
           }
         },
@@ -203,61 +203,61 @@
         "kv_gb": 0.698351616,
         "benchmarks": {
           "b1": {
-            "e2e_s": 1.5013495449999823,
-            "prefill_time_s": 0.036361852000027284,
-            "decode_time_s": 1.458396570000275,
-            "e2e_tok_s": 85.25662822910537,
-            "decode_tok_s": 87.08193821381248,
-            "tpot_ms": 11.483437559057284,
-            "speedup_vs_bf16": 2.1588373911953185
+            "e2e_s": 1.3127340830000094,
+            "prefill_time_s": 0.03978825299998334,
+            "decode_time_s": 1.2666255460002276,
+            "e2e_tok_s": 97.50641935606626,
+            "decode_tok_s": 100.26641291188452,
+            "tpot_ms": 9.973429496064783,
+            "speedup_vs_bf16": 2.469423551182318
           },
           "b4": {
-            "e2e_s": 1.552624131000016,
-            "prefill_time_s": 0.0625178290000008,
-            "decode_time_s": 1.4806408590001752,
-            "e2e_tok_s": 329.76429373813124,
-            "decode_tok_s": 343.0946788426699,
-            "tpot_ms": 11.65858944094626,
-            "speedup_vs_bf16": 2.1445513865969517
+            "e2e_s": 1.3811534820000588,
+            "prefill_time_s": 0.06241491200000837,
+            "decode_time_s": 1.3062436720000505,
+            "e2e_tok_s": 370.70463686524465,
+            "decode_tok_s": 388.9014055257987,
+            "tpot_ms": 10.285383244094886,
+            "speedup_vs_bf16": 2.4089376397053033
           },
           "b8": {
-            "e2e_s": 1.6147045920000096,
-            "prefill_time_s": 0.09132418799998732,
-            "decode_time_s": 1.5123901499999306,
-            "e2e_tok_s": 634.1717271836395,
-            "decode_tok_s": 671.7843276088823,
-            "tpot_ms": 11.90858385826717,
-            "speedup_vs_bf16": 2.1001396396598593
+            "e2e_s": 1.4472841389999758,
+            "prefill_time_s": 0.08700838599997951,
+            "decode_time_s": 1.350201797000068,
+            "e2e_tok_s": 707.5321095604276,
+            "decode_tok_s": 752.4801124227424,
+            "tpot_ms": 10.63151021259896,
+            "speedup_vs_bf16": 2.334410507210058
           },
           "b16": {
-            "e2e_s": 1.747617081000044,
-            "prefill_time_s": 0.15415868200000205,
-            "decode_time_s": 1.578675388999784,
-            "e2e_tok_s": 1171.881427725613,
-            "decode_tok_s": 1287.1550504676159,
-            "tpot_ms": 12.430514874014047,
-            "speedup_vs_bf16": 2.015269783804513
+            "e2e_s": 1.590467518999958,
+            "prefill_time_s": 0.1392008039999837,
+            "decode_time_s": 1.4367522419986472,
+            "e2e_tok_s": 1287.6716912067,
+            "decode_tok_s": 1414.3009077009071,
+            "tpot_ms": 11.313009779516907,
+            "speedup_vs_bf16": 2.2080448931193053
           },
           "b32": {
-            "e2e_s": 2.1264263299999584,
-            "prefill_time_s": 0.26559960700001284,
-            "decode_time_s": 1.8384407689999307,
-            "e2e_tok_s": 1926.2364946356172,
-            "decode_tok_s": 2210.568906286125,
-            "tpot_ms": 14.475911566928588,
-            "speedup_vs_bf16": 1.8499701680236817
+            "e2e_s": 1.905741627999987,
+            "prefill_time_s": 0.24973160700005792,
+            "decode_time_s": 1.6340240960004166,
+            "e2e_tok_s": 2149.2945002721153,
+            "decode_tok_s": 2487.1114262925557,
+            "tpot_ms": 12.86633146457021,
+            "speedup_vs_bf16": 2.0511315466737035
           },
           "long_b16_p1024": {
-            "e2e_s": 4.26944073300001,
-            "prefill_time_s": 2.376278181000089,
-            "decode_time_s": 1.8700964080001654,
-            "e2e_tok_s": 479.6881203128754,
-            "decode_tok_s": 1051.8174312218807,
-            "tpot_ms": 14.725168566930437,
-            "speedup_vs_bf16": 1.343209065457702
+            "e2e_s": 3.9331605940000145,
+            "prefill_time_s": 2.1781626640000695,
+            "decode_time_s": 1.7327911899998298,
+            "e2e_tok_s": 520.7008336054718,
+            "decode_tok_s": 1135.162742834694,
+            "tpot_ms": 13.644025118108896,
+            "speedup_vs_bf16": 1.4293866132942314
           }
         },
-        "sanity_text": "In LLM single-request decode, memory bandwidth becomes the limiting factor because the decoding process requires frequent access to the memory, and the system's ability to fetch data from memory constrains the overall performance. As the workload increases, the time spent waiting for memory access becomes significant, overshadowing other factors like CPU speed."
+        "sanity_text": "In single-request decode, the decoding process is memory-intensive, and the system's memory bandwidth becomes the limiting factor as it constrains the speed at which data can be fetched and processed."
       },
       "w4a16_int8kv": {
         "quantize": "w4a16",
@@ -266,61 +266,61 @@
         "kv_gb": 0.360087552,
         "benchmarks": {
           "b1": {
-            "e2e_s": 1.5180936009999755,
-            "prefill_time_s": 0.03579597699996384,
-            "decode_time_s": 1.475466903000381,
-            "e2e_tok_s": 84.31627662199867,
-            "decode_tok_s": 86.07444852998319,
-            "tpot_ms": 11.61784962992426,
-            "speedup_vs_bf16": 2.135026149155142
+            "e2e_s": 1.3139410999999654,
+            "prefill_time_s": 0.039969511000094826,
+            "decode_time_s": 1.2679052479993516,
+            "e2e_tok_s": 97.41684768061778,
+            "decode_tok_s": 100.16521360755891,
+            "tpot_ms": 9.983505889758673,
+            "speedup_vs_bf16": 2.4671550810002305
           },
           "b4": {
-            "e2e_s": 1.5618329210000184,
-            "prefill_time_s": 0.06332136100002117,
-            "decode_time_s": 1.4899426690002997,
-            "e2e_tok_s": 327.81995635754305,
-            "decode_tok_s": 340.9527162148128,
-            "tpot_ms": 11.731832039372438,
-            "speedup_vs_bf16": 2.131906805286205
+            "e2e_s": 1.3702492519998941,
+            "prefill_time_s": 0.06137954999996964,
+            "decode_time_s": 1.3007475760008447,
+            "e2e_tok_s": 373.65464659274966,
+            "decode_tok_s": 390.54464476639555,
+            "tpot_ms": 10.242106897644446,
+            "speedup_vs_bf16": 2.4281075900198625
           },
           "b8": {
-            "e2e_s": 1.6274644160000094,
-            "prefill_time_s": 0.09209368500000892,
-            "decode_time_s": 1.524942193999891,
-            "e2e_tok_s": 629.199624847585,
-            "decode_tok_s": 666.2547629658364,
-            "tpot_ms": 12.007418850392844,
-            "speedup_vs_bf16": 2.0836738958229857
+            "e2e_s": 1.4355082739999716,
+            "prefill_time_s": 0.08487236500002382,
+            "decode_time_s": 1.3402596249993621,
+            "e2e_tok_s": 713.33618798774,
+            "decode_tok_s": 758.0620806961066,
+            "tpot_ms": 10.553225393695765,
+            "speedup_vs_bf16": 2.353560311837027
           },
           "b16": {
-            "e2e_s": 1.7707386700000143,
-            "prefill_time_s": 0.15640306299997064,
-            "decode_time_s": 1.5995337560002554,
-            "e2e_tok_s": 1156.5794742597357,
-            "decode_tok_s": 1270.3701890488114,
-            "tpot_ms": 12.594753984253979,
-            "speedup_vs_bf16": 1.9889552064732419
+            "e2e_s": 1.5783424710000418,
+            "prefill_time_s": 0.14096341900005882,
+            "decode_time_s": 1.4233992259997876,
+            "e2e_tok_s": 1297.5637655510734,
+            "decode_tok_s": 1427.568571686369,
+            "tpot_ms": 11.20786792125817,
+            "speedup_vs_bf16": 2.225007403352004
           },
           "b32": {
-            "e2e_s": 2.244187564000015,
-            "prefill_time_s": 0.28037321499999734,
-            "decode_time_s": 1.940427657999976,
-            "e2e_tok_s": 1825.1593876134557,
-            "decode_tok_s": 2094.3836701383743,
-            "tpot_ms": 15.278957937007684,
-            "speedup_vs_bf16": 1.752895051244468
+            "e2e_s": 1.8787750830000505,
+            "prefill_time_s": 0.24531358500007627,
+            "decode_time_s": 1.6118122750000339,
+            "e2e_tok_s": 2180.1438804795403,
+            "decode_tok_s": 2521.3854386360936,
+            "tpot_ms": 12.69143523622074,
+            "speedup_vs_bf16": 2.080571968603211
           },
           "long_b16_p1024": {
-            "e2e_s": 4.295096596999997,
-            "prefill_time_s": 2.4476195329999655,
-            "decode_time_s": 1.8240710999998555,
-            "e2e_tok_s": 476.82280334055116,
-            "decode_tok_s": 1078.3570881640283,
-            "tpot_ms": 14.362764566927996,
-            "speedup_vs_bf16": 1.335185686162577
+            "e2e_s": 3.8591245669999807,
+            "prefill_time_s": 2.191738272999828,
+            "decode_time_s": 1.645072565999044,
+            "e2e_tok_s": 530.6903066858195,
+            "decode_tok_s": 1195.6919352098314,
+            "tpot_ms": 12.953327291331055,
+            "speedup_vs_bf16": 1.4568089221775142
           }
         },
-        "sanity_text": "In single-request decode, the system spends most of its time waiting for memory bandwidth, as the decoding process is slow compared to the speed at then available memory. This leads to high idle times and underutilization of the CPU."
+        "sanity_text": "In single-request decode, the system spends most of its time waiting for memory bandwidth, as the decoder must wait for data to be fetched from memory for each instruction. This waiting degrades overall performance, making memory bandwidth the limiting factor."
       },
       "w4a16_fp8kv": {
         "quantize": "w4a16",
@@ -329,61 +329,61 @@
         "kv_gb": 0.360087552,
         "benchmarks": {
           "b1": {
-            "e2e_s": 1.5127181899999869,
-            "prefill_time_s": 0.037612258000081056,
-            "decode_time_s": 1.4685185690007074,
-            "e2e_tok_s": 84.61589266669763,
-            "decode_tok_s": 86.4817120333865,
-            "tpot_ms": 11.563138338588248,
-            "speedup_vs_bf16": 2.1426129178760442
+            "e2e_s": 1.3197996530000182,
+            "prefill_time_s": 0.04115740099996401,
+            "decode_time_s": 1.272252127999991,
+            "e2e_tok_s": 96.98441707348913,
+            "decode_tok_s": 99.8229809995656,
+            "tpot_ms": 10.017733291338512,
+            "speedup_vs_bf16": 2.4562034499943164
           },
           "b4": {
-            "e2e_s": 1.5637692079999397,
-            "prefill_time_s": 0.06265533199996298,
-            "decode_time_s": 1.4924899080008345,
-            "e2e_tok_s": 327.4140438248224,
-            "decode_tok_s": 340.37081073496677,
-            "tpot_ms": 11.75188903937665,
-            "speedup_vs_bf16": 2.129267040152705
+            "e2e_s": 1.3745073239999783,
+            "prefill_time_s": 0.06193676000009418,
+            "decode_time_s": 1.3045619049994457,
+            "e2e_tok_s": 372.49710573387097,
+            "decode_tok_s": 389.4027550959461,
+            "tpot_ms": 10.272140984247605,
+            "speedup_vs_bf16": 2.4205855806702377
           },
           "b8": {
-            "e2e_s": 1.6277580260000377,
-            "prefill_time_s": 0.09215631699998994,
-            "decode_time_s": 1.5246357160003754,
-            "e2e_tok_s": 629.0861317491524,
-            "decode_tok_s": 666.3886916314046,
-            "tpot_ms": 12.005005637798233,
-            "speedup_vs_bf16": 2.0832980491167556
+            "e2e_s": 1.4348337059999494,
+            "prefill_time_s": 0.08444450600006803,
+            "decode_time_s": 1.340505413000642,
+            "e2e_tok_s": 713.6715535173217,
+            "decode_tok_s": 757.9230864318139,
+            "tpot_ms": 10.555160732288519,
+            "speedup_vs_bf16": 2.354666806942243
           },
           "b16": {
-            "e2e_s": 1.7584004830000595,
-            "prefill_time_s": 0.1532622980000724,
-            "decode_time_s": 1.5905370059997495,
-            "e2e_tok_s": 1164.6948575138276,
-            "decode_tok_s": 1277.5559401227285,
-            "tpot_ms": 12.523913433068893,
-            "speedup_vs_bf16": 2.0029111292048665
+            "e2e_s": 1.5846345689999453,
+            "prefill_time_s": 0.14196376799998234,
+            "decode_time_s": 1.4286941740004977,
+            "e2e_tok_s": 1292.411537691294,
+            "decode_tok_s": 1422.2777953312295,
+            "tpot_ms": 11.24956042520077,
+            "speedup_vs_bf16": 2.2161725811751554
           },
           "b32": {
-            "e2e_s": 2.2093494910000118,
-            "prefill_time_s": 0.2771824700000707,
-            "decode_time_s": 1.9082149649998428,
-            "e2e_tok_s": 1853.9393684364709,
-            "decode_tok_s": 2129.739088384277,
-            "tpot_ms": 15.025314685038131,
-            "speedup_vs_bf16": 1.7805355336603843
+            "e2e_s": 1.8750732979999611,
+            "prefill_time_s": 0.24537607799993566,
+            "decode_time_s": 1.6076600500008453,
+            "e2e_tok_s": 2184.4479383120547,
+            "decode_tok_s": 2527.8976111883003,
+            "tpot_ms": 12.658740551187758,
+            "speedup_vs_bf16": 2.08467945075508
           },
           "long_b16_p1024": {
-            "e2e_s": 4.239356094999948,
-            "prefill_time_s": 2.3898235559998966,
-            "decode_time_s": 1.8264020689999825,
-            "e2e_tok_s": 483.0922324301764,
-            "decode_tok_s": 1076.9808211381405,
-            "tpot_ms": 14.381118653543169,
-            "speedup_vs_bf16": 1.3527411636318463
+            "e2e_s": 3.8760638600000448,
+            "prefill_time_s": 2.193657187999861,
+            "decode_time_s": 1.659596362999764,
+            "e2e_tok_s": 528.3710676531465,
+            "decode_tok_s": 1185.2279529250086,
+            "tpot_ms": 13.067687897635938,
+            "speedup_vs_bf16": 1.45044233120554
           }
         },
-        "sanity_text": "In single-request decode, the memory bandwidth is the limiting factor because the system must wait for the previous request to complete before starting the next one, leading to high latency and low throughput."
+        "sanity_text": "In single-request decode, the system waits for the previous request to complete before starting the next request, leading to high memory bandwidth bottlenecks as the system struggles to keep up with the memory's speed."
       }
     }
   }

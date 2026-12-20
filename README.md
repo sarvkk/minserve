@@ -135,23 +135,23 @@ On NVIDIA L4 (`sm_89`, `Qwen/Qwen2.5-3B-Instruct`, `group_size=128`, [l4_m7_quan
 
 - Resident weights dropped from `6.17 GB` to `2.05 GB` (`3.01x` reduction, `66.7%` saved).
 - The KV pool dropped from `0.70 GB` to `0.36 GB` (`1.94x` capacity, `48.4%` saved including `float32` scales).
-- All `166` CUDA Triton parity checks passed (`max_diff` `8.34e-6` in `float32`, `0.03125` in `bfloat16`, `max_kv_ulp_diff=1` for both `int8` and native `fp8`, covering `dequantize_w4a16`, `M=0` to `256`, and `group_size=8`).
-- In `128 MiB` L2-flushed CUDA-Graph microbenchmarks, `W4A16` beat `bfloat16` `F.linear` by `1.50x` to `2.85x` at `M=1` (`o_proj` `0.029` vs `0.054 ms`, `qkv_proj` `0.043` vs `0.065 ms`, `down_proj` `0.096` vs `0.238 ms`, `gate_up_proj` `0.146` vs `0.418 ms`), `1.93x` to `3.39x` at `M=4`, `1.79x` to `3.37x` at `M=16`, and `1.35x` to `3.73x` at `M=64`, while `M=512` (`dequantize_w4a16` plus cuBLAS) ran at `0.63x` to `0.89x`. At `ctx=2048`, `paged_decode_attention` improved from `0.025 ms` to `0.019 ms` (`1.26x` `int8`) and `0.020 ms` (`1.20x` `fp8`) at `B=1`, and from `0.187 ms` to `0.133 ms` (`1.41x` `int8`) and `0.134 ms` (`1.40x` `fp8`) at `B=16`.
+- All `180` CUDA Triton parity checks passed (`max_diff` `8.34e-6` in `float32`, `0.03125` in `bfloat16`, `max_kv_ulp_diff=1` for both `int8` and native `fp8`, covering `dequantize_w4a16`, `M=0` to `256`, `group_size=8`, and native `float16` `0x6400` unpack).
+- In `128 MiB` L2-flushed CUDA-Graph microbenchmarks, `W4A16` beat `bfloat16` `F.linear` by `2.41x` to `3.09x` at `M=1` (`o_proj` `0.020` vs `0.053 ms`, `qkv_proj` `0.028` vs `0.067 ms`, `down_proj` `0.077` vs `0.238 ms`, `gate_up_proj` `0.135` vs `0.418 ms`), `2.48x` to `3.70x` at `M=4`, `2.48x` to `3.52x` at `M=16`, and `2.04x` to `3.83x` at `M=64`, while `M=512` (`dequantize_w4a16` plus cuBLAS) ran at `0.62x` to `0.87x`. At `ctx=2048`, `paged_decode_attention` improved from `0.026 ms` to `0.020 ms` (`1.25x` `int8` and `fp8`) at `B=1`, and from `0.187 ms` to `0.134 ms` (`1.40x` `int8` and `fp8`) at `B=16`.
 
-End-to-end L4 throughput (`prompt=64`, `decode=128`, CUDA Graphs, `long_b16_p1024` with `B=16` and `prompt=1024`, after routing `M=1` onto Tensor Cores and adding `dequantize_w4a16` plus cuBLAS for `M >= 128`):
+End-to-end L4 throughput (`prompt=64`, `decode=128`, CUDA Graphs, `long_b16_p1024` with `B=16` and `prompt=1024`, using bit-exact zero-`I2F`/zero-`F2F` `bfloat16` bit-shift unpack, `4 MiB` L2-bounded Split-K, and `dequantize_w4a16` plus cuBLAS for `M >= 128`):
 
 | Case | `bf16` (`tok/s`) | `w4a16 + bf16kv` (`tok/s`) | `w4a16 + int8kv` (`tok/s`) | `w4a16 + fp8kv` (`tok/s`) | Best gain vs `bf16` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `B=1` | 39.5 | 85.3 (`11.48 ms`) | 84.3 | 84.6 | 2.16x |
-| `B=4` | 153.8 | 329.8 (`11.66 ms`) | 327.8 | 327.4 | 2.14x |
-| `B=8` | 302.0 | 634.2 (`11.91 ms`) | 629.2 | 629.1 | 2.10x |
-| `B=16` | 581.5 | 1171.9 (`12.43 ms`) | 1156.6 | 1164.7 | 2.02x |
-| `B=32` | 1041.2 | 1926.2 (`14.48 ms`) | 1825.2 | 1853.9 | 1.85x |
-| `long_b16_p1024` | 357.1 | 479.7 | 476.8 | 483.1 | 1.35x |
+| `B=1` | 39.5 | 97.5 (`9.97 ms`) | 97.4 | 97.0 | 2.47x |
+| `B=4` | 153.9 | 370.7 (`10.29 ms`) | 373.7 | 372.5 | 2.43x |
+| `B=8` | 303.1 | 707.5 (`10.63 ms`) | 713.3 | 713.7 | 2.35x |
+| `B=16` | 583.2 | 1287.7 (`11.31 ms`) | 1297.6 | 1292.4 | 2.23x |
+| `B=32` | 1047.9 | 2149.3 (`12.87 ms`) | 2180.1 | 2184.4 | 2.08x |
+| `long_b16_p1024` | 364.3 | 520.7 | 530.7 | 528.4 | 1.46x |
 
-At `B=1`, `w4a16` breaks past L4's `48.6 tok/s` `bfloat16` HBM ceiling (`85.3 tok/s` e2e, `87.1 tok/s` pure decode). Adding `dequantize_w4a16` plus cuBLAS for `M >= 128` cut `long_b16_p1024` prefill from `2.961 s` to `2.376 s` (`20%` faster, raising e2e from `1.18x` to `1.35x` with `fp8` KV and pure decode from `536.9` to `1078.4 tok/s` with `int8` KV). ChatML-formatted prompts produced coherent answers across all four modes, though AWQ or GPTQ remains necessary for general 4-bit fidelity, and `fp8` KV requires Ada or Hopper (`sm >= 8.9`, so Ampere and A100 GPUs use `int8`).
+At `B=1`, `w4a16` runs at `97.5 tok/s` e2e (`100.3 tok/s` pure decode, `2.06x` past L4's `48.6 tok/s` `bfloat16` HBM ceiling). From `B=4` through `B=32` (`2184.4` vs `2149.3 tok/s` with `fp8` KV) and on `long_b16_p1024` (`530.7` vs `520.7 tok/s`, `1195.7 tok/s` pure decode with `int8` KV), 8-bit KV now beats `bfloat16` KV end-to-end. ChatML-formatted prompts produced coherent answers across all four modes, though AWQ or GPTQ remains necessary for general 4-bit fidelity, and `fp8` KV requires Ada or Hopper (`sm >= 8.9`, so Ampere and A100 GPUs use `int8`).
 
-On NVIDIA A100-80GB (`sm_80`, `2039 GB/s` HBM2e, [a100_m7_quant.json](results/a100_m7_quant.json)), all `130` CUDA Triton parity checks passed (`max_diff` `3.81e-6` in `float32`, `0.03125` in `bfloat16`, bit-exact `int8` KV with `max_kv_ulp_diff=0`, `fp8_guard_verified=True`). Resident weights dropped from `6.17 GB` to `2.05 GB` (`3.01x`), and the KV pool dropped from `0.70 GB` to `0.36 GB` (`48.4%` saved):
+On NVIDIA A100-80GB (`sm_80`, `2039 GB/s` HBM2e, [a100_m7_quant.json](results/a100_m7_quant.json), measuring the pre-bitcast v2 kernel pending an A100 re-run on v3), all `130` CUDA Triton parity checks passed (`max_diff` `3.81e-6` in `float32`, `0.03125` in `bfloat16`, bit-exact `int8` KV with `max_kv_ulp_diff=0`, `fp8_guard_verified=True`). Resident weights dropped from `6.17 GB` to `2.05 GB` (`3.01x`), and the KV pool dropped from `0.70 GB` to `0.36 GB` (`48.4%` saved):
 
 | Case | `bf16` (`tok/s`) | `w4a16 + bf16kv` (`tok/s`) | `w4a16 + int8kv` (`tok/s`) | Best gain vs `bf16` |
 | :--- | ---: | ---: | ---: | ---: |
@@ -167,7 +167,7 @@ The Tensor Core `M=1` path lifted A100-80GB `B=1` to `176.9 tok/s` e2e (`185.7 t
 
 ## Repository layout
 
-Source files in `src/minserve/` total `7,091` lines across `17` Python files (`wc -l src/minserve/*.py src/minserve/kernels/*.py`). The suite in `tests/` contains `95` CPU unit, parity, and statistical tests across `9` files (`uv run pytest -v`).
+Source files in `src/minserve/` total `7,119` lines across `17` Python files (`wc -l src/minserve/*.py src/minserve/kernels/*.py`). The suite in `tests/` contains `96` CPU unit, parity, and statistical tests across `9` files (`uv run pytest -v`).
 
 | Path | Role and key symbols |
 | :--- | :--- |
@@ -187,7 +187,7 @@ Source files in `src/minserve/` total `7,091` lines across `17` Python files (`w
 | [src/minserve/speculative.py](src/minserve/speculative.py) | `SpeculativeEngine`, `NeuralDraftProposer`, `NgramDraftProposer`, `verify_draft_tokens` |
 | [src/minserve/roofline.py](src/minserve/roofline.py) | `HARDWARE_SPECS`, `w4a16_weight_bytes`, `decode_step_analysis`, `prefill_analysis`, `crossover_batch_size` |
 | [benchmarks/](benchmarks/) | `roofline_report.py`, `bench_m1_baseline.py` through `bench_m7_quant.py`, and `bench_vllm_comparison.py` |
-| [tests/](tests/) | `95` tests across parity, KV cache, continuous batching, paged Radix, CUDA Graphs, HTTP SSE, speculative TVD, fused ops, and quantization |
+| [tests/](tests/) | `96` tests across parity, KV cache, continuous batching, paged Radix, CUDA Graphs, HTTP SSE, speculative TVD, fused ops, and quantization |
 
 ## Supported models and scope
 
