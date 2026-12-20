@@ -159,6 +159,40 @@ def verify_m7_kernels(device: torch.device) -> dict:
                 tri = w4a16_linear(x, qw, sc, bias=bias, group_size=group_size, use_triton=True)
                 _record(f"w4a16[{label}, {dtype}, M={m}, g={group_size}]", tri, ref, rtol, atol)
 
+    # Also verify the native FP16 magic-constant (0x6400) path.
+    fp16_cases = [
+        ("qkv_proj", 2048, 2560, True, 128, [0, 1, 16, 64, 128]),
+        ("down_proj", 11008, 2048, False, 128, [1, 16, 64, 256]),
+        ("tail_k40_n50_g8", 40, 50, True, 8, [1, 16]),
+    ]
+    for label, k, n, use_bias, group_size, m_list in fp16_cases:
+        torch.manual_seed(500 + k + n + group_size)
+        w = torch.randn((n, k), dtype=torch.float16, device=device) * (k**-0.5)
+        qw, sc = pack_w4a16_weight(w, group_size=group_size)
+        deq_ref = dequantize_w4a16_ref(qw, sc, group_size=group_size, out_dtype=torch.float16)
+        deq_tri = dequantize_w4a16(
+            qw, sc, group_size=group_size, out_dtype=torch.float16, use_triton=True
+        )
+        _record(
+            f"dequant_w4a16[{label}, {torch.float16}, g={group_size}]",
+            deq_tri,
+            deq_ref,
+            2e-2,
+            2e-2,
+        )
+        bias = torch.randn((n,), dtype=torch.float16, device=device) * 0.05 if use_bias else None
+        for m in m_list:
+            x = torch.randn((m, k), dtype=torch.float16, device=device)
+            ref = w4a16_linear_ref(x, qw, sc, bias=bias, group_size=group_size)
+            tri = w4a16_linear(x, qw, sc, bias=bias, group_size=group_size, use_triton=True)
+            _record(
+                f"w4a16[{label}, {torch.float16}, M={m}, g={group_size}]",
+                tri,
+                ref,
+                2e-2,
+                2e-2,
+            )
+
     # 2. Quantized KV cache parity (int8 always; fp8 on sm >= 8.9 else capability guard test)
     kv_modes = ["int8", "fp8"] if supports_fp8 else ["int8"]
     fp8_guard_verified = False

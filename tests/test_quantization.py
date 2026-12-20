@@ -640,3 +640,26 @@ def test_dequantize_w4a16_and_large_m_fallback(m: int, use_bias: bool) -> None:
     y_fp = lin(x)
     assert y_q.shape == (m, 64)
     assert F.cosine_similarity(y_q.reshape(-1), y_fp.reshape(-1), dim=0).item() > 0.99
+
+
+def test_w4a16_magic_constant_bit_identities() -> None:
+    nibbles = torch.arange(16, dtype=torch.int32)
+
+    # BF16 bit-shift: ((q_u4 << 16) | 0x43000000) -> f32 - 136.0 has zero lower 16 bits.
+    bf16_f32 = ((nibbles << 16) | 0x43000000).view(torch.float32) - 136.0
+    bf16_bits = bf16_f32.view(torch.int32)
+    assert torch.equal(bf16_bits & 0xFFFF, torch.zeros_like(bf16_bits))
+    bf16_got = (bf16_bits >> 16).to(torch.int16).view(torch.bfloat16)
+    bf16_exp = (nibbles - 8).to(torch.bfloat16)
+    assert torch.equal(bf16_got.view(torch.int16), bf16_exp.view(torch.int16))
+
+    # FP16 magic constant 0x6400 minus 1032.0 is bit-exact for all 16 nibbles.
+    fp16_magic = (nibbles | 0x6400).to(torch.int16).view(torch.float16)
+    fp16_got = fp16_magic - torch.tensor(1032.0, dtype=torch.float16)
+    fp16_exp = (nibbles - 8).to(torch.float16)
+    assert torch.equal(fp16_got.view(torch.int16), fp16_exp.view(torch.int16))
+
+    # FP32 magic constant 0x43000000 minus 136.0 is bit-exact for all 16 nibbles.
+    fp32_got = ((nibbles << 16) | 0x43000000).view(torch.float32) - 136.0
+    fp32_exp = (nibbles - 8).to(torch.float32)
+    assert torch.equal(fp32_got.view(torch.int32), fp32_exp.view(torch.int32))

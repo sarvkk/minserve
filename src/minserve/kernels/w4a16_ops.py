@@ -149,27 +149,28 @@ def w4a16_linear_ref(
 if TRITON_AVAILABLE:
 
     def _select_gemm_config(m: int, n: int, k: int, group_size: int) -> tuple[int, int, int]:
-        """Static tile selection keyed only on (m, n, k, group_size) for CUDA Graph safety."""
-        del k
+        """Static tile selection keyed only on (m, group_size) for CUDA Graph safety."""
+        del n, k
         block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
-        if n <= 4096 and m <= 32:
-            block_n = 32
-            block_k = min(128, max(16, group_size))
-        else:
-            block_n = 64
-            block_k = min(64, max(16, group_size))
+        block_n = 64
+        block_k = min(64, max(16, group_size))
         return block_m, block_n, block_k
 
     def _select_split_k(
         m: int, n: int, k: int, block_m: int, block_n: int, block_k: int
     ) -> int:
-        """Static Split-K count: only split large-K narrow projections to avoid launch tax."""
+        """Static L2-bounded Split-K count keeping partial fp32 buffers <= 4 MiB."""
         grid_mn = triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
         num_k_tiles = triton.cdiv(k, block_k)
-        if k < 4096 or grid_mn >= 128 or num_k_tiles < 4:
+        if num_k_tiles < 8:
             return 1
+        max_partial_bytes = 4 * 1024 * 1024
         for sk in (4, 2):
-            if sk <= num_k_tiles // 2 and grid_mn * sk <= 512:
+            if sk > num_k_tiles // 4:
+                continue
+            if sk * m * n * 4 > max_partial_bytes:
+                continue
+            if grid_mn < 128 or m <= 16:
                 return sk
         return 1
 
@@ -206,8 +207,11 @@ if TRITON_AVAILABLE:
         packed = tl.load(qw_ptrs, mask=k_pack_mask[:, None] & n_mask[None, :], other=0)
 
         shifts = tl.arange(0, 8) * 4
-        q_i32 = ((packed[:, None, :] >> shifts[None, :, None]) & 0xF) - 8
-        w_f32 = tl.reshape(q_i32, (BLOCK_K, BLOCK_N)).to(tl.float32)
+        q_u4 = (packed[:, None, :] >> shifts[None, :, None]) & 0xF
+        w_f32 = tl.reshape(
+            ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0,
+            (BLOCK_K, BLOCK_N),
+        )
 
         if BLOCK_K <= GROUP_SIZE:
             g_idx = (pid_k * BLOCK_K) // GROUP_SIZE
@@ -263,6 +267,8 @@ if TRITON_AVAILABLE:
         BLOCK_K_PACK: tl.constexpr,
         SPLIT_K: tl.constexpr,
         HAS_BIAS: tl.constexpr,
+        IS_BF16: tl.constexpr,
+        IS_FP16: tl.constexpr,
     ) -> None:
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -294,20 +300,40 @@ if TRITON_AVAILABLE:
             qw_ptrs = qweight_ptr + k_pack_offs[:, None] * sqw_k + n_offs[None, :] * sqw_n
             packed = tl.load(qw_ptrs, mask=k_pack_mask[:, None] & n_mask[None, :], other=0)
 
-            q_i32 = ((packed[:, None, :] >> shifts[None, :, None]) & 0xF) - 8
+            q_u4 = (packed[:, None, :] >> shifts[None, :, None]) & 0xF
 
             if BLOCK_K <= GROUP_SIZE:
-                q_tile = tl.reshape(q_i32, (BLOCK_K, BLOCK_N)).to(tl.float32).to(a.dtype)
-                dot_blk = tl.dot(a, q_tile, out_dtype=tl.float32, input_precision="ieee")
                 g_idx = (k_tile * BLOCK_K) // GROUP_SIZE
                 s_vec = tl.load(
                     scales_ptr + g_idx * ss_g + n_offs * ss_n,
                     mask=n_mask,
                     other=0.0,
                 ).to(tl.float32)
-                acc += dot_blk * s_vec[None, :]
+                if IS_BF16:
+                    v_f32 = ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0
+                    q_tile = tl.reshape(
+                        (v_f32.to(tl.int32, bitcast=True) >> 16).to(tl.int16),
+                        (BLOCK_K, BLOCK_N),
+                    ).to(tl.bfloat16, bitcast=True)
+                    dot_blk = tl.dot(a, q_tile, out_dtype=tl.float32, input_precision="ieee")
+                    acc += dot_blk * s_vec[None, :]
+                elif IS_FP16:
+                    q_u16 = (q_u4 | 0x6400).to(tl.int16)
+                    q_tile = tl.reshape(q_u16, (BLOCK_K, BLOCK_N)).to(
+                        tl.float16, bitcast=True
+                    ) - tl.full((1, 1), 1032.0, dtype=tl.float16)
+                    dot_blk = tl.dot(a, q_tile, out_dtype=tl.float32, input_precision="ieee")
+                    acc += dot_blk * s_vec[None, :]
+                else:
+                    q_f32 = ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0
+                    q_tile = tl.reshape(q_f32, (BLOCK_K, BLOCK_N)).to(a.dtype)
+                    dot_blk = tl.dot(a, q_tile, out_dtype=tl.float32, input_precision="ieee")
+                    acc += dot_blk * s_vec[None, :]
             else:
-                w_f32 = tl.reshape(q_i32, (BLOCK_K, BLOCK_N)).to(tl.float32)
+                w_f32 = tl.reshape(
+                    ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0,
+                    (BLOCK_K, BLOCK_N),
+                )
                 g_offs = k_offs // GROUP_SIZE
                 s_mat = tl.load(
                     scales_ptr + g_offs[:, None] * ss_g + n_offs[None, :] * ss_n,
@@ -503,8 +529,10 @@ def w4a16_linear(
         BLOCK_K_PACK=block_k_pack,
         SPLIT_K=split_k,
         HAS_BIAS=has_bias,
+        IS_BF16=(x_2d.dtype == torch.bfloat16),
+        IS_FP16=(x_2d.dtype == torch.float16),
         num_warps=4,
-        num_stages=3,
+        num_stages=3 if x_2d.dtype in (torch.bfloat16, torch.float16) else 2,
     )
     if split_k > 1:
         _w4a16_splitk_reduce_kernel[(m, triton.cdiv(n, 64))](
