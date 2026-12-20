@@ -151,19 +151,18 @@ End-to-end L4 throughput (`prompt=64`, `decode=128`, CUDA Graphs, `long_b16_p102
 
 At `B=1`, `w4a16` runs at `97.5 tok/s` e2e (`100.3 tok/s` pure decode, `2.06x` past L4's `48.6 tok/s` `bfloat16` HBM ceiling). From `B=4` through `B=32` (`2184.4` vs `2149.3 tok/s` with `fp8` KV) and on `long_b16_p1024` (`530.7` vs `520.7 tok/s`, `1195.7 tok/s` pure decode with `int8` KV), 8-bit KV now beats `bfloat16` KV end-to-end. ChatML-formatted prompts produced coherent answers across all four modes, though AWQ or GPTQ remains necessary for general 4-bit fidelity, and `fp8` KV requires Ada or Hopper (`sm >= 8.9`, so Ampere and A100 GPUs use `int8`).
 
-On NVIDIA A100-80GB (`sm_80`, `2039 GB/s` HBM2e, [a100_m7_quant.json](results/a100_m7_quant.json), measuring the pre-bitcast v2 kernel pending an A100 re-run on v3), all `130` CUDA Triton parity checks passed (`max_diff` `3.81e-6` in `float32`, `0.03125` in `bfloat16`, bit-exact `int8` KV with `max_kv_ulp_diff=0`, `fp8_guard_verified=True`). Resident weights dropped from `6.17 GB` to `2.05 GB` (`3.01x`), and the KV pool dropped from `0.70 GB` to `0.36 GB` (`48.4%` saved):
+On NVIDIA A100-80GB (`sm_80`, `2039 GB/s` HBM2e, [a100_m7_quant.json](results/a100_m7_quant.json), v3 kernel), all `144` CUDA Triton parity checks passed (`max_diff` `3.81e-6` in `float32`, `0.03125` in `bfloat16`, bit-exact `int8` KV with `max_kv_ulp_diff=0`, `fp8_guard_verified=True`, including native `float16` `0x6400`). Resident weights dropped from `6.17 GB` to `2.05 GB` (`3.01x`), and the KV pool dropped from `0.70 GB` to `0.36 GB` (`48.4%` saved):
 
 | Case | `bf16` (`tok/s`) | `w4a16 + bf16kv` (`tok/s`) | `w4a16 + int8kv` (`tok/s`) | Best gain vs `bf16` |
 | :--- | ---: | ---: | ---: | ---: |
-| `B=1` | 171.0 | 176.9 (`5.38 ms`) | 175.9 (`5.42 ms`) | 1.03x |
-| `B=4` | 726.2 | 692.5 (`5.46 ms`) | 688.9 (`5.49 ms`) | 0.95x |
-| `B=8` | 1416.7 | 1354.3 (`5.57 ms`) | 1347.9 (`5.59 ms`) | 0.96x |
-| `B=16` | 2668.8 | 2579.2 (`5.84 ms`) | 2543.9 (`5.93 ms`) | 0.97x |
-| `B=32` | 4838.9 | 4645.8 (`6.30 ms`) | 4619.1 (`6.33 ms`) | 0.96x |
-| `B=64` | 8225.6 | 5914.9 (`9.74 ms`) | 5885.6 (`9.76 ms`) | 0.72x |
-| `long_b16_p1024` | 1403.6 | 1363.7 | 1297.2 | 0.97x |
+| `B=1` | 169.9 | 200.9 (`4.67 ms`) | 199.3 (`4.71 ms`) | 1.18x |
+| `B=4` | 718.6 | 775.7 (`4.80 ms`) | 771.2 (`4.85 ms`) | 1.08x |
+| `B=8` | 1403.2 | 1509.6 (`4.94 ms`) | 1495.4 (`5.00 ms`) | 1.08x |
+| `B=16` | 2635.2 | 2807.5 (`5.31 ms`) | 2786.7 (`5.37 ms`) | 1.07x |
+| `B=32` | 4634.3 | 4590.8 (`6.37 ms`) | 4565.5 (`6.40 ms`) | 0.99x |
+| `long_b16_p1024` | 1358.6 | 1361.4 | 1292.8 | 1.00x |
 
-The Tensor Core `M=1` path lifted A100-80GB `B=1` to `176.9 tok/s` e2e (`185.7 tok/s` pure decode, `106.3%` of `vLLM 0.35.0` at `166.4 tok/s`), and `dequantize_w4a16` plus cuBLAS kept prefill within `4.5%` of `bfloat16` (`0.109` vs `0.105 s` at `B=64`, `0.544` vs `0.521 s` on `long_b16_p1024`). End-to-end `W4A16` still plateaued near `1.0x` (and fell to `0.72x` at `B=64` where decode TPOT rose from `6.70` to `9.74 ms`) because Triton's `I2F`/`F2F` nibble unpack (`int32 -> float32 -> bfloat16`) saturates Ampere's conversion pipe around `423 GB/s` effective raw INT4 bandwidth on `gate_up_proj` (`0.053` vs `0.077 ms`, `1.44x`), while narrow `qkv_proj` and `o_proj` ran at `0.72x` and `0.61x`, and `int8` KV decode ran at `0.122` vs `0.100 ms` at `B=16`, `ctx=2048` (buying `48.4%` capacity rather than latency on `2039 GB/s` HBM2e).
+`4 MiB` L2-bounded Split-K flipped narrow projections past `bfloat16` (`qkv_proj` `0.017` vs `0.022 ms`, `1.24x` at `M=1` and `1.44x` at `M=16`, `o_proj` `0.017` vs `0.018 ms`, `1.06x`), lifting A100-80GB `B=1` to `200.9 tok/s` e2e (`214.1 tok/s` pure decode, `4.67 ms` TPOT, `1.18x` vs `bfloat16`, `120.7%` of `vLLM 0.35.0` at `166.4 tok/s`). `W4A16` beat `bfloat16` across `B=1` through `B=16` (`1.07x` to `1.18x`), matched on `long_b16_p1024` (`2266.9` vs `2143.0 tok/s` pure decode), and lifted `M=64` microbenchmarks (`gate_up_proj` `1.02x`, `qkv_proj` `0.84x`, `o_proj` `0.79x`, `down_proj` `0.82x`). Even with zero `I2F` and zero inner-loop `F2F` in PTX, `gate_up_proj` at `M=1` stayed flat at `0.054` vs `0.079 ms` (`1.45x`, `415 GB/s` raw INT4) and `down_proj` at `0.042` vs `0.061 ms` (`1.46x`), showing the remaining Triton ceiling on `2039 GB/s` HBM2e is Triton's `st.shared::cta.b16` plus `ldmatrix` layout round-trip rather than conversion instructions, while `int8` KV decode (`0.124` vs `0.101 ms` at `B=16`, `ctx=2048`) buys `48.4%` capacity rather than latency on A100.
 
 ## Repository layout
 
