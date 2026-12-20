@@ -18,7 +18,7 @@ uv sync --extra cpu --extra dev --extra server
 uv run pytest -v
 ```
 
-The test run reports `91 passed` across `9` test files.
+The test run reports `95 passed` across `9` test files.
 
 3. Run the linter.
 

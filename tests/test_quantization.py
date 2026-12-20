@@ -14,6 +14,7 @@ from minserve.cudagraph import CUDAGraphRunner
 from minserve.engine import ContinuousEngine, MinimalEngine, PagedEngine
 from minserve.kernels import (
     W4A16Linear,
+    dequantize_w4a16,
     dequantize_w4a16_ref,
     fused_rope_and_kv_write_ref,
     pack_w4a16_weight,
@@ -618,3 +619,24 @@ def test_cudagraph_cpu_fallback_quantized_kv_and_continuous_w4a16(kv_cache_dtype
     done = cont.run_to_completion()
     assert len(done) == 1
     assert len(done[0].output_ids) == 4
+
+
+@pytest.mark.parametrize("m", [128, 160])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_dequantize_w4a16_and_large_m_fallback(m: int, use_bias: bool) -> None:
+    torch.manual_seed(61)
+    lin = nn.Linear(128, 64, bias=use_bias)
+    qlin = W4A16Linear.from_linear(lin, group_size=128)
+    deq_pub = dequantize_w4a16(
+        qlin.qweight, qlin.scales, group_size=128, out_dtype=torch.float32, use_triton=False
+    )
+    deq_ref = dequantize_w4a16_ref(
+        qlin.qweight, qlin.scales, group_size=128, out_dtype=torch.float32
+    )
+    assert torch.equal(deq_pub, deq_ref)
+
+    x = torch.randn((m, 128), dtype=torch.float32)
+    y_q = qlin(x, use_triton=False)
+    y_fp = lin(x)
+    assert y_q.shape == (m, 64)
+    assert F.cosine_similarity(y_q.reshape(-1), y_fp.reshape(-1), dim=0).item() > 0.99

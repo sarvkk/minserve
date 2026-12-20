@@ -17,6 +17,8 @@ from minserve.engine import PagedEngine
 from minserve.kernels import (
     TRITON_AVAILABLE,
     check_fp8_triton_support,
+    dequantize_w4a16,
+    dequantize_w4a16_ref,
     fused_rope_and_kv_write,
     fused_rope_and_kv_write_ref,
     pack_w4a16_weight,
@@ -44,22 +46,33 @@ def _median_ms(
     iters: int = 50,
     flush_buf: torch.Tensor | None = None,
 ) -> float:
-    for _ in range(warmup):
-        fn()
-    _sync(device)
     times: list[float] = []
     if device.type == "cuda":
+        capture_stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(capture_stream):
+            for _ in range(warmup):
+                fn()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            fn()
+        torch.cuda.synchronize(device)
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
         for _ in range(iters):
-            if flush_buf is not None:
-                flush_buf.zero_()
-            start.record()
-            fn()
-            end.record()
+            with torch.cuda.stream(capture_stream):
+                if flush_buf is not None:
+                    flush_buf.zero_()
+                start.record(capture_stream)
+                graph.replay()
+                end.record(capture_stream)
             torch.cuda.synchronize(device)
             times.append(start.elapsed_time(end))
+        del graph
+        torch.cuda.synchronize(device)
     else:
+        for _ in range(warmup):
+            fn()
         for _ in range(iters):
             t0 = time.perf_counter()
             fn()
@@ -122,8 +135,24 @@ def verify_m7_kernels(device: torch.device) -> dict:
             torch.manual_seed(100 + k + n + group_size)
             w = torch.randn((n, k), dtype=dtype, device=device) * (k**-0.5)
             qw, sc = pack_w4a16_weight(w, group_size=group_size)
+            deq_ref = dequantize_w4a16_ref(qw, sc, group_size=group_size, out_dtype=dtype)
+            deq_tri = dequantize_w4a16(
+                qw, sc, group_size=group_size, out_dtype=dtype, use_triton=True
+            )
+            _record(
+                f"dequant_w4a16[{label}, {dtype}, g={group_size}]",
+                deq_tri,
+                deq_ref,
+                rtol,
+                atol,
+            )
             bias = torch.randn((n,), dtype=dtype, device=device) * 0.05 if use_bias else None
-            m_list = [0, 1, 2, 4, 8, 16, 32, 64, 128] if label == "qkv_proj" else [1, 4, 16, 64]
+            if label == "qkv_proj":
+                m_list = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256]
+            elif label == "down_proj":
+                m_list = [1, 4, 16, 64, 256]
+            else:
+                m_list = [1, 4, 16, 64]
             for m in m_list:
                 x = torch.randn((m, k), dtype=dtype, device=device)
                 ref = w4a16_linear_ref(x, qw, sc, bias=bias, group_size=group_size)
@@ -467,7 +496,7 @@ def verify_m7_kernels(device: torch.device) -> dict:
             _record(f"prefill[{kv_dtype_name}, {dtype}]", pre_tri, pre_ref, rtol, atol)
 
     # 3. Microbenchmarks: W4A16 Triton vs bf16 F.linear & bf16 vs int8/fp8 decode attention
-    flush_buf = torch.empty(64 * 1024 * 1024, dtype=torch.int8, device=device)
+    flush_buf = torch.empty(128 * 1024 * 1024, dtype=torch.int8, device=device)
     linear_bench: dict[str, dict[str, float]] = {}
     for label, k, n in [
         ("qkv_proj", 2048, 2560),
@@ -477,7 +506,7 @@ def verify_m7_kernels(device: torch.device) -> dict:
     ]:
         w = torch.randn((n, k), dtype=torch.bfloat16, device=device) * (k**-0.5)
         qw, sc = pack_w4a16_weight(w, group_size=128)
-        for m in [1, 4, 16, 64]:
+        for m in [1, 4, 16, 64, 512]:
             x = torch.randn((m, k), dtype=torch.bfloat16, device=device)
             tri_ms = _median_ms(
                 functools.partial(w4a16_linear, x, qw, sc, None, 128, True),

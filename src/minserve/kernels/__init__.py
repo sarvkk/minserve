@@ -20,6 +20,7 @@ from minserve.kernels.paged_ops import (
 )
 from minserve.kernels.w4a16_ops import (
     W4A16Linear,
+    dequantize_w4a16,
     dequantize_w4a16_ref,
     pack_w4a16_weight,
     resolve_group_size,
@@ -32,6 +33,7 @@ __all__ = [
     "W4A16Linear",
     "check_fp8_triton_support",
     "dequantize_kv_tensor",
+    "dequantize_w4a16",
     "dequantize_w4a16_ref",
     "fused_add_rms_norm",
     "fused_add_rms_norm_ref",
