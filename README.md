@@ -149,7 +149,21 @@ End-to-end L4 throughput (`prompt=64`, `decode=128`, CUDA Graphs, `long_b16_p102
 | `B=32` | 1041.2 | 1926.2 (`14.48 ms`) | 1825.2 | 1853.9 | 1.85x |
 | `long_b16_p1024` | 357.1 | 479.7 | 476.8 | 483.1 | 1.35x |
 
-At `B=1`, `w4a16` breaks past L4's `48.6 tok/s` `bfloat16` HBM ceiling (`85.3 tok/s` e2e, `87.1 tok/s` pure decode). Adding `dequantize_w4a16` plus cuBLAS for `M >= 128` cut `long_b16_p1024` prefill from `2.961 s` to `2.376 s` (`20%` faster, raising e2e from `1.18x` to `1.35x` with `fp8` KV and pure decode from `536.9` to `1078.4 tok/s` with `int8` KV). ChatML-formatted prompts produced coherent answers across all four modes, though AWQ or GPTQ remains necessary for general 4-bit fidelity, and `fp8` KV requires Ada or Hopper (`sm >= 8.9`, so Ampere and A100 GPUs use `int8`). The redesigned Tensor Core `M=1` kernel awaits re-benchmarking on A100 after the earlier scalar `M=1` run hit an ALU ceiling on A100-40GB.
+At `B=1`, `w4a16` breaks past L4's `48.6 tok/s` `bfloat16` HBM ceiling (`85.3 tok/s` e2e, `87.1 tok/s` pure decode). Adding `dequantize_w4a16` plus cuBLAS for `M >= 128` cut `long_b16_p1024` prefill from `2.961 s` to `2.376 s` (`20%` faster, raising e2e from `1.18x` to `1.35x` with `fp8` KV and pure decode from `536.9` to `1078.4 tok/s` with `int8` KV). ChatML-formatted prompts produced coherent answers across all four modes, though AWQ or GPTQ remains necessary for general 4-bit fidelity, and `fp8` KV requires Ada or Hopper (`sm >= 8.9`, so Ampere and A100 GPUs use `int8`).
+
+On NVIDIA A100-80GB (`sm_80`, `2039 GB/s` HBM2e, [a100_m7_quant.json](results/a100_m7_quant.json)), all `130` CUDA Triton parity checks passed (`max_diff` `3.81e-6` in `float32`, `0.03125` in `bfloat16`, bit-exact `int8` KV with `max_kv_ulp_diff=0`, `fp8_guard_verified=True`). Resident weights dropped from `6.17 GB` to `2.05 GB` (`3.01x`), and the KV pool dropped from `0.70 GB` to `0.36 GB` (`48.4%` saved):
+
+| Case | `bf16` (`tok/s`) | `w4a16 + bf16kv` (`tok/s`) | `w4a16 + int8kv` (`tok/s`) | Best gain vs `bf16` |
+| :--- | ---: | ---: | ---: | ---: |
+| `B=1` | 171.0 | 176.9 (`5.38 ms`) | 175.9 (`5.42 ms`) | 1.03x |
+| `B=4` | 726.2 | 692.5 (`5.46 ms`) | 688.9 (`5.49 ms`) | 0.95x |
+| `B=8` | 1416.7 | 1354.3 (`5.57 ms`) | 1347.9 (`5.59 ms`) | 0.96x |
+| `B=16` | 2668.8 | 2579.2 (`5.84 ms`) | 2543.9 (`5.93 ms`) | 0.97x |
+| `B=32` | 4838.9 | 4645.8 (`6.30 ms`) | 4619.1 (`6.33 ms`) | 0.96x |
+| `B=64` | 8225.6 | 5914.9 (`9.74 ms`) | 5885.6 (`9.76 ms`) | 0.72x |
+| `long_b16_p1024` | 1403.6 | 1363.7 | 1297.2 | 0.97x |
+
+The Tensor Core `M=1` path lifted A100-80GB `B=1` to `176.9 tok/s` e2e (`185.7 tok/s` pure decode, `106.3%` of `vLLM 0.35.0` at `166.4 tok/s`), and `dequantize_w4a16` plus cuBLAS kept prefill within `4.5%` of `bfloat16` (`0.109` vs `0.105 s` at `B=64`, `0.544` vs `0.521 s` on `long_b16_p1024`). End-to-end `W4A16` still plateaued near `1.0x` (and fell to `0.72x` at `B=64` where decode TPOT rose from `6.70` to `9.74 ms`) because Triton's `I2F`/`F2F` nibble unpack (`int32 -> float32 -> bfloat16`) saturates Ampere's conversion pipe around `423 GB/s` effective raw INT4 bandwidth on `gate_up_proj` (`0.053` vs `0.077 ms`, `1.44x`), while narrow `qkv_proj` and `o_proj` ran at `0.72x` and `0.61x`, and `int8` KV decode ran at `0.122` vs `0.100 ms` at `B=16`, `ctx=2048` (buying `48.4%` capacity rather than latency on `2039 GB/s` HBM2e).
 
 ## Repository layout
 
