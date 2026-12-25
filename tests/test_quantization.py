@@ -24,6 +24,8 @@ from minserve.kernels import (
     resolve_group_size,
     w4a16_linear,
 )
+from minserve.kernels.paged_ops import TRITON_AVAILABLE
+from minserve.kernels.w4a16_ops import _select_split_k
 from minserve.kv_cache import PagedKVCache, resolve_kv_cache_dtype
 from minserve.model import QwenForCausalLM
 from minserve.roofline import w4a16_weight_bytes, weight_bytes
@@ -49,6 +51,40 @@ def _tiny_config(qk_norm: bool = False) -> ModelConfig:
         head_dim=16,
         qk_norm=qk_norm,
     )
+
+
+@pytest.mark.parametrize(
+    "m,n,k,group_size,num_sms,expected",
+    [
+        (1, 22016, 2048, 128, 108, 1),  # gate_up_proj already has 344 CTAs
+        (16, 6912, 2048, 128, 108, 1),  # exactly one wave
+        (1, 2048, 11008, 128, 108, 3),  # down_proj: 96 CTAs, 28/29/29 groups
+        (1, 2048, 11008, 128, 64, 2),
+        (1, 2048, 11008, 128, 132, 4),
+        (1, 2048, 448, 64, 108, 1),  # too few K tiles
+        (1, 2048, 1024, 512, 108, 2),  # only two groups
+        (127, 4160, 2048, 128, 512, 1),  # two partials exceed 4 MiB
+    ],
+)
+def test_w4a16_split_k(m, n, k, group_size, num_sms, expected) -> None:
+    block_m = 16 if m <= 16 else 64
+    assert _select_split_k(m, n, k, block_m, 64, 64, group_size, num_sms) == expected
+
+
+@pytest.mark.skipif(
+    not (TRITON_AVAILABLE and torch.cuda.is_available()), reason="requires Triton CUDA"
+)
+@pytest.mark.parametrize("group_size,k", [(8, 152), (64, 576), (128, 11008), (256, 1792)])
+def test_w4a16_group_boundaries_cuda(group_size: int, k: int) -> None:
+    # Power-of-two inputs and scales keep the FP32 sums exact. The
+    # partial N tile and uneven group counts exercise both masks and splits.
+    x = torch.full((1, k), 0.125, device="cuda", dtype=torch.float16)
+    scales = (2 ** (torch.arange(k // group_size, device="cuda") % 3)).half()
+    weight = (7 * scales.repeat_interleave(group_size)).expand(67, -1)
+    qweight, packed_scales = pack_w4a16_weight(weight, group_size)
+    actual = w4a16_linear(x, qweight, packed_scales, group_size=group_size)
+    expected = (weight.float().sum(dim=1) * 0.125).half().unsqueeze(0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_resolve_group_size() -> None:

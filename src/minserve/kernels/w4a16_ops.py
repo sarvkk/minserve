@@ -146,33 +146,31 @@ def w4a16_linear_ref(
     return out.reshape(*orig_shape[:-1], n)
 
 
+def _select_split_k(
+    m: int, n: int, k: int, block_m: int, block_n: int, block_k: int, group_size: int, num_sms: int
+) -> int:
+    """Fill at most one wave with splits, capped at four and 4 MiB of FP32 partials."""
+    grid_mn = ((m + block_m - 1) // block_m) * ((n + block_n - 1) // block_n)
+    # Split on whole groups or whole tiles, whichever is larger. Keep at least
+    # four tiles per split, even when the groups don't divide evenly.
+    unit = max(block_k, group_size)
+    units = (k + unit - 1) // unit
+    min_units = max(1, 4 * block_k // unit)
+    memory_limit = (4 * 1024 * 1024) // (4 * m * n)
+    return max(1, min(4, num_sms // grid_mn, units // min_units, memory_limit))
+
+
 if TRITON_AVAILABLE:
 
     def _select_gemm_config(m: int, n: int, k: int, group_size: int) -> tuple[int, int, int]:
         """Static tile selection keyed only on (m, group_size) for CUDA Graph safety."""
         del n, k
+        # Keep the minimum portable MMA tile even for M=1. A dedicated
+        # GEMV needs a separate benchmark against this masked Tensor Core path.
         block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
         block_n = 64
         block_k = min(64, max(16, group_size))
         return block_m, block_n, block_k
-
-    def _select_split_k(
-        m: int, n: int, k: int, block_m: int, block_n: int, block_k: int
-    ) -> int:
-        """Static L2-bounded Split-K count keeping partial fp32 buffers <= 4 MiB."""
-        grid_mn = triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
-        num_k_tiles = triton.cdiv(k, block_k)
-        if num_k_tiles < 8:
-            return 1
-        max_partial_bytes = 4 * 1024 * 1024
-        for sk in (4, 2):
-            if sk > num_k_tiles // 4:
-                continue
-            if sk * m * n * 4 > max_partial_bytes:
-                continue
-            if grid_mn < 128 or m <= 16:
-                return sk
-        return 1
 
     @triton.jit
     def _w4a16_dequant_kernel(
@@ -280,68 +278,70 @@ if TRITON_AVAILABLE:
         n_mask = n_offs < N
 
         k_pack_total = K // 8
-        num_k_tiles = tl.cdiv(K, BLOCK_K)
-        tiles_per_split = tl.cdiv(num_k_tiles, SPLIT_K)
-        k_start_tile = pid_k * tiles_per_split
-        k_end_tile = tl.minimum(k_start_tile + tiles_per_split, num_k_tiles)
+        # Both sizes are powers of two. A unit contains one full scale
+        # group, or one masked tile for groups smaller than BLOCK_K.
+        TILES_PER_UNIT: tl.constexpr = GROUP_SIZE // BLOCK_K if GROUP_SIZE >= BLOCK_K else 1
+        num_units = tl.cdiv(K, BLOCK_K * TILES_PER_UNIT)
+        start = pid_k * num_units // SPLIT_K
+        end = (pid_k + 1) * num_units // SPLIT_K
 
         shifts = tl.arange(0, 8) * 4
         acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
 
-        for k_tile in range(k_start_tile, k_end_tile):
-            k_offs = k_tile * BLOCK_K + tl.arange(0, BLOCK_K)
-            k_mask = k_offs < K
-            k_pack_offs = k_tile * BLOCK_K_PACK + tl.arange(0, BLOCK_K_PACK)
-            k_pack_mask = k_pack_offs < k_pack_total
+        for unit in range(start, end):
+            group_acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+            for tile in tl.range(TILES_PER_UNIT, loop_unroll_factor=2):
+                k_tile = unit * TILES_PER_UNIT + tile
+                k_offs = k_tile * BLOCK_K + tl.arange(0, BLOCK_K)
+                k_mask = k_offs < K
+                k_pack_offs = k_tile * BLOCK_K_PACK + tl.arange(0, BLOCK_K_PACK)
+                k_pack_mask = k_pack_offs < k_pack_total
 
-            a_ptrs = x_ptr + m_offs[:, None] * sx_m + k_offs[None, :] * sx_k
-            a = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+                a_ptrs = x_ptr + m_offs[:, None] * sx_m + k_offs[None, :] * sx_k
+                a = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
 
-            qw_ptrs = qweight_ptr + k_pack_offs[:, None] * sqw_k + n_offs[None, :] * sqw_n
-            packed = tl.load(qw_ptrs, mask=k_pack_mask[:, None] & n_mask[None, :], other=0)
+                qw_ptrs = qweight_ptr + k_pack_offs[:, None] * sqw_k + n_offs[None, :] * sqw_n
+                packed = tl.load(qw_ptrs, mask=k_pack_mask[:, None] & n_mask[None, :], other=0)
 
-            q_u4 = (packed[:, None, :] >> shifts[None, :, None]) & 0xF
+                q_u4 = (packed[:, None, :] >> shifts[None, :, None]) & 0xF
+
+                if BLOCK_K <= GROUP_SIZE:
+                    if IS_BF16:
+                        v_f32 = ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0
+                        q_tile = tl.reshape(
+                            (v_f32.to(tl.int32, bitcast=True) >> 16).to(tl.int16),
+                            (BLOCK_K, BLOCK_N),
+                        ).to(tl.bfloat16, bitcast=True)
+                    elif IS_FP16:
+                        q_u16 = (q_u4 | 0x6400).to(tl.int16)
+                        q_tile = tl.reshape(q_u16, (BLOCK_K, BLOCK_N)).to(
+                            tl.float16, bitcast=True
+                        ) - tl.full((1, 1), 1032.0, dtype=tl.float16)
+                    else:
+                        q_f32 = ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0
+                        q_tile = tl.reshape(q_f32, (BLOCK_K, BLOCK_N)).to(a.dtype)
+                    # IEEE prevents TF32 truncation for FP32 inputs. It has no
+                    # effect on FP16/BF16 MMA.
+                    group_acc = tl.dot(a, q_tile, group_acc, input_precision="ieee")
+                else:
+                    w_f32 = tl.reshape(
+                        ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0,
+                        (BLOCK_K, BLOCK_N),
+                    )
+                    g_offs = k_offs // GROUP_SIZE
+                    s_mat = tl.load(
+                        scales_ptr + g_offs[:, None] * ss_g + n_offs[None, :] * ss_n,
+                        mask=k_mask[:, None] & n_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    w_tile = tl.where(k_mask[:, None], w_f32 * s_mat, 0.0).to(a.dtype)
+                    acc = tl.dot(a, w_tile, acc, out_dtype=tl.float32, input_precision="ieee")
 
             if BLOCK_K <= GROUP_SIZE:
-                g_idx = (k_tile * BLOCK_K) // GROUP_SIZE
                 s_vec = tl.load(
-                    scales_ptr + g_idx * ss_g + n_offs * ss_n,
-                    mask=n_mask,
-                    other=0.0,
+                    scales_ptr + unit * ss_g + n_offs * ss_n, mask=n_mask, other=0.0
                 ).to(tl.float32)
-                if IS_BF16:
-                    v_f32 = ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0
-                    q_tile = tl.reshape(
-                        (v_f32.to(tl.int32, bitcast=True) >> 16).to(tl.int16),
-                        (BLOCK_K, BLOCK_N),
-                    ).to(tl.bfloat16, bitcast=True)
-                    dot_blk = tl.dot(a, q_tile, out_dtype=tl.float32, input_precision="ieee")
-                    acc += dot_blk * s_vec[None, :]
-                elif IS_FP16:
-                    q_u16 = (q_u4 | 0x6400).to(tl.int16)
-                    q_tile = tl.reshape(q_u16, (BLOCK_K, BLOCK_N)).to(
-                        tl.float16, bitcast=True
-                    ) - tl.full((1, 1), 1032.0, dtype=tl.float16)
-                    dot_blk = tl.dot(a, q_tile, out_dtype=tl.float32, input_precision="ieee")
-                    acc += dot_blk * s_vec[None, :]
-                else:
-                    q_f32 = ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0
-                    q_tile = tl.reshape(q_f32, (BLOCK_K, BLOCK_N)).to(a.dtype)
-                    dot_blk = tl.dot(a, q_tile, out_dtype=tl.float32, input_precision="ieee")
-                    acc += dot_blk * s_vec[None, :]
-            else:
-                w_f32 = tl.reshape(
-                    ((q_u4 << 16) | 0x43000000).to(tl.float32, bitcast=True) - 136.0,
-                    (BLOCK_K, BLOCK_N),
-                )
-                g_offs = k_offs // GROUP_SIZE
-                s_mat = tl.load(
-                    scales_ptr + g_offs[:, None] * ss_g + n_offs[None, :] * ss_n,
-                    mask=k_mask[:, None] & n_mask[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                w_tile = tl.where(k_mask[:, None], w_f32 * s_mat, 0.0).to(a.dtype)
-                acc = tl.dot(a, w_tile, acc, out_dtype=tl.float32, input_precision="ieee")
+                acc += group_acc * s_vec[None, :]
 
         if SPLIT_K == 1:
             if HAS_BIAS:
@@ -493,7 +493,8 @@ def w4a16_linear(
 
     block_m, block_n, block_k = _select_gemm_config(m, n, k, group_size)
     block_k_pack = block_k // 8
-    split_k = _select_split_k(m, n, k, block_m, block_n, block_k)
+    num_sms = torch.cuda.get_device_properties(x_2d.device).multi_processor_count
+    split_k = _select_split_k(m, n, k, block_m, block_n, block_k, group_size, num_sms)
     partial = (
         torch.empty((split_k, m, n), dtype=torch.float32, device=x_2d.device)
         if split_k > 1

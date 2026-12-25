@@ -14,8 +14,8 @@ Measured on `Qwen/Qwen2.5-3B-Instruct` against `vLLM 0.35.0` (`64` prompt, `128`
 | :--- | :--- | :--- | :--- | :--- |
 | **BF16 Decode (`B=1`–`64`)** | A100-80GB | `171.5` – `8,289.3 tok/s` | **103.0% – 109.0%** of `vLLM` | [a100_m6_minserve.json](results/a100_m6_minserve.json) |
 | **BF16 Decode (`B=1`–`32`)** | L4 | `39.4` – `1,034.2 tok/s` | **100.7% – 101.5%** of `vLLM` | [l4_m6_minserve.json](results/l4_m6_minserve.json) |
-| **W4A16 + 8-bit KV (`B=1`)** | A100-80GB | `200.9 tok/s` (`4.67 ms` TPOT) | **1.18x** vs BF16 (`120.7%` of `vLLM`) | [a100_m7_quant.json](results/a100_m7_quant.json) |
-| **W4A16 + 8-bit KV (`B=1`–`32`)** | L4 | `97.5` – `2,184.4 tok/s` | **2.08x – 2.47x** vs BF16 | [l4_m7_quant.json](results/l4_m7_quant.json) |
+| **W4A16 + BF16 KV (`B=1`)** | A100-80GB | `200.9 tok/s` (`4.67 ms` TPOT) | **1.18x** vs BF16 (`120.7%` of `vLLM`) | [a100_m7_quant.json](results/a100_m7_quant.json) |
+| **W4A16 + BF16 KV (`B=1`), FP8 KV (`B=32`)** | L4 | `97.5` – `2,184.4 tok/s` | **2.08x – 2.47x** vs BF16 | [l4_m7_quant.json](results/l4_m7_quant.json) |
 | **Speculative Decode (RAG)** | L4 | `57.0 tok/s` (N-gram) / `56.8` (0.5B) | **117%** of L4 BF16 HBM ceiling | [m5_l4_speculative.json](results/m5_l4_speculative.json) |
 | **Memory Footprint (M7)** | L4 / A100 | `2.05 GB` weights · `0.36 GB` KV | **3.01x** smaller weights · **1.94x** KV capacity | [l4_m7_quant.json](results/l4_m7_quant.json) |
 
@@ -114,7 +114,13 @@ Symmetric group-wise `W4A16` (`group_size=128`) in [w4a16_ops.py](src/minserve/k
 | `B=32` | 4,634.3 | 4,590.8 (`6.37 ms`) | 4,565.5 (`6.40 ms`) | 0.99x |
 | `long_b16_p1024` | 1,358.6 | **1,361.4** | 1,292.8 | 1.00x |
 
-> On L4, `B=1` hits `100.3 tok/s` pure decode (`2.06x` past the `48.6 tok/s` BF16 HBM ceiling), and 8-bit KV beats BF16 KV from `B=4` through `B=32` and on `long_b16_p1024`. On A100-80GB, `B=1` hits `214.1 tok/s` pure decode (`120.7%` of `vLLM 0.35.0`); the remaining Triton ceiling on `2,039 GB/s` HBM2e is Triton's `st.shared::cta.b16` + `ldmatrix` round-trip rather than unpack instructions, while `int8` KV trades latency for `48.4%` capacity. ChatML prompts stay coherent across all modes, though AWQ/GPTQ is needed for general 4-bit fidelity.
+Both `B=1` headline rates use BF16 KV. A100 reached `200.9 tok/s` with BF16 KV and `199.3` with INT8 KV. L4 reached `97.5 tok/s` with BF16 KV and `97.0` with FP8 KV.
+
+> On L4, `B=1` hits `100.3 tok/s` pure decode (`2.06x` past the `48.6 tok/s` BF16 HBM ceiling), and 8-bit KV beats BF16 KV from `B=4` through `B=32` and on `long_b16_p1024`. On A100-80GB, `B=1` hits `214.1 tok/s` pure decode (`120.7%` of `vLLM 0.35.0`). INT8 KV saves `48.4%` of KV memory on A100 at a small latency cost. ChatML prompts stay coherent across all modes, though AWQ/GPTQ is needed for general 4-bit fidelity.
+
+Triton's `st.shared::cta.b16` and `ldmatrix` layout conversion is a possible bottleneck on A100. Confirming it requires Nsight Compute and SASS profiling.
+
+On A100, isolated L2-flushed `M=1` linear timings across 36 layers sum to `4.719 ms`, more than the integrated `4.670 ms` TPOT. The Amdahl estimates of `297` and `441 tok/s` are illustrative until an integrated trace measures each operator's share of decode time.
 
 ---
 
